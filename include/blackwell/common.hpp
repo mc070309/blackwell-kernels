@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -36,6 +37,15 @@ constexpr size_t align_up(size_t n, size_t align) noexcept {
 struct MxFp8Weight {
     const fp8_e4m3* data = nullptr; // [N, K] row-major FP8 E4M3
     const uint8_t*  sf   = nullptr; // swizzled 128x4 UE8M0 scale factors
+};
+
+// Blackwell Native NVIDIA NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) weight descriptor.
+// Every 16 contiguous elements along K share one 8-bit unsigned E4M3 micro-scale factor
+// stored in cuBLASLt's 128x4 swizzled block-scaling layout, scaled by a tensor-level FP32 global_scale.
+struct NvFp4Weight {
+    const uint8_t* data         = nullptr; // [N, K / 2] packed FP4 E2M1x2
+    const uint8_t* sf           = nullptr; // swizzled 128x4 UE4M3 micro-scales (16 elem/block)
+    float          global_scale = 1.0f;    // tensor-level FP32 dequant scale = amax / (6.0 * 448.0)
 };
 
 } // namespace blackwell

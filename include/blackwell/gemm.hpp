@@ -75,6 +75,43 @@ public:
         int32_t            K,
         cudaStream_t       stream) const;
 
+    // Blackwell Native NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3):
+    // C[M, N] = alpha * (A_fp4[M, K] @ B_fp4[N, K]^T) (+ optional bias[N])
+    // If alpha_dev != nullptr, reads device FP32 alpha=alpha_dev[0], beta=alpha_dev[1]; else uses alpha_host.
+    void gemm_nvfp4_nt(
+        const uint8_t* A_fp4,
+        const uint8_t* A_sf,
+        const uint8_t* B_fp4,
+        const uint8_t* B_sf,
+        bf16*          C,
+        int32_t        M,
+        int32_t        N,
+        int32_t        K,
+        float          alpha_host,
+        cudaStream_t   stream,
+        const float*   alpha_dev = nullptr,
+        const bf16*    bias = nullptr) const;
+
+    // 128-bit uint4 Blackwell W4A16 NVFP4 Decode GEMV (32 FP4 weights/thread = 1024 K/iter, M = 1..8)
+    void gemv_nvfp4_w4a16(
+        const bf16*        A,     // [M, K] BF16 activations
+        const NvFp4Weight& W,     // [N, K/2] NVFP4 weights + swizzled UE4M3 sf + global_scale
+        bf16*              C,     // [M, N] BF16 output
+        int32_t            M,     // 1..8
+        int32_t            N,
+        int32_t            K,
+        cudaStream_t       stream,
+        const bf16*        bias = nullptr) const;
+
+    void gemv_nvfp4_w4a16_f32out(
+        const bf16*        A,
+        const NvFp4Weight& W,
+        float*             C_f32,
+        int32_t            M,
+        int32_t            N,
+        int32_t            K,
+        cudaStream_t       stream) const;
+
 private:
     struct Key {
         int32_t kind; // 0=bf16->bf16, 1=bf16->f32, 2=mxfp8->bf16

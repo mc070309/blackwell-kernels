@@ -4,6 +4,7 @@
 #include "blackwell/common.hpp"
 #include "blackwell/gemm.hpp"
 #include "blackwell/mxfp8.hpp"
+#include "blackwell/nvfp4.hpp"
 #include "blackwell/norm.hpp"
 #include "blackwell/rope.hpp"
 #include "blackwell/sampling.hpp"
@@ -48,14 +49,14 @@ int main() {
     cudaStream_t stream = nullptr;
     BK_CUDA_CHECK(cudaStreamCreate(&stream));
 
-    // 1. Compute-bound GEMM: BF16 vs Blackwell Native MXFP8 (VEC32_UE8M0)
-    std::printf("=== 1. cuBLASLt GEMM: BF16 vs Blackwell Native MXFP8 (VEC32_UE8M0) ===\n");
+    // 1. Compute-bound GEMM: BF16 vs Blackwell Native MXFP8 vs NVFP4 (VEC16_UE4M3)
+    std::printf("=== 1. cuBLASLt GEMM: BF16 vs MXFP8 (VEC32_UE8M0) vs NVFP4 (VEC16_UE4M3) ===\n");
     struct GemmShape { int32_t M, N, K; const char* tag; };
     const GemmShape gshapes[] = {
-        {1024, 4096, 1024, "ViT MLP Gate/Up  (1024x4096x1024)"},
-        {4096, 8192, 1024, "ViT Fused GateUp (4096x8192x1024)"},
-        {1024, 9216, 1536, "LLM Prefill MLP  (1024x9216x1536)"},
-        {2048, 4096, 4096, "Large 4K Square  (2048x4096x4096)"},
+        {1024,  4096, 1024, "ViT MLP Gate/Up  (1024x4096x1024)"},
+        {4096,  8192, 1024, "ViT Fused GateUp (4096x8192x1024)"},
+        {1024, 12288, 4096, "8B Prefill MLP  (1024x12288x4096)"},
+        {2048,  4096, 4096, "Large 4K Square  (2048x4096x4096)"},
     };
     for (auto [M, N, K, tag] : gshapes) {
         GpuArena::Scope s(arena);
@@ -66,16 +67,24 @@ int main() {
         uint8_t*  dAs = arena.alloc<uint8_t>(mxfp8_sf_bytes(M, K));
         fp8_e4m3* dBq = arena.alloc<fp8_e4m3>(static_cast<size_t>(N) * K);
         uint8_t*  dBs = arena.alloc<uint8_t>(mxfp8_sf_bytes(N, K));
+        uint8_t*  dA4 = arena.alloc<uint8_t>(nvfp4_data_bytes(M, K));
+        uint8_t*  dA4s = arena.alloc<uint8_t>(nvfp4_sf_bytes(M, K));
+        uint8_t*  dB4 = arena.alloc<uint8_t>(nvfp4_data_bytes(N, K));
+        uint8_t*  dB4s = arena.alloc<uint8_t>(nvfp4_sf_bytes(N, K));
+        float*    dSc = arena.alloc<float>(4);
         BK_CUDA_CHECK(cudaMemsetAsync(dA, 0x3C, static_cast<size_t>(M) * K * 2, stream));
         BK_CUDA_CHECK(cudaMemsetAsync(dB, 0x3C, static_cast<size_t>(N) * K * 2, stream));
         launch_quantize_bf16_to_mxfp8(dA, dAq, dAs, M, M, K, stream);
         quantize_weight_bf16_to_mxfp8(dB, dBq, dBs, N, K, stream);
+        float w4_gs = quantize_weight_bf16_to_nvfp4(dB, dB4, dB4s, N, K, dSc, stream);
+        launch_quantize_bf16_to_nvfp4(dA, dA4, dA4s, nullptr, 1.0f / 64.0f, M, M, K, stream);
 
         const double flops = 2.0 * M * N * K;
         const double ms_bf = bench_ms(stream, 5, 30, [&]() { gemm.gemm_bf16_nt(dA, dB, dC, M, N, K, stream); });
         const double ms_mx = bench_ms(stream, 5, 30, [&]() { gemm.gemm_mxfp8_nt(dAq, dAs, dBq, dBs, dC, M, N, K, stream); });
-        std::printf("  %-36s | BF16: %6.3f ms (%5.1f TF/s) | MXFP8: %6.3f ms (%5.1f TF/s) | %.2fx\n",
-                    tag, ms_bf, flops / (ms_bf * 1e9), ms_mx, flops / (ms_mx * 1e9), ms_bf / ms_mx);
+        const double ms_f4 = bench_ms(stream, 5, 30, [&]() { gemm.gemm_nvfp4_nt(dA4, dA4s, dB4, dB4s, dC, M, N, K, w4_gs / 64.0f, stream); });
+        std::printf("  %-35s | BF16: %5.1f | MXFP8: %5.1f | NVFP4: %5.1f TF/s (%.2fx BF16)\n",
+                    tag, flops / (ms_bf * 1e9), flops / (ms_mx * 1e9), flops / (ms_f4 * 1e9), ms_bf / ms_f4);
     }
 
     // 2. Memory-bound Decode GEMV (L2-cold GDDR7 rotation): BF16 vs Vectorized W8A16 MXFP8 (M=1, M=4)
@@ -118,6 +127,43 @@ int main() {
         });
         std::printf("  %-30s | BF16: %6.3f ms (%5.1f GB/s) | W8A16: %6.3f ms (%5.1f GB/s) | %.2fx\n",
                     tag, ms_bf, bytes_bf / (ms_bf * 1e6), ms_mx, bytes_mx / (ms_mx * 1e6), ms_bf / ms_mx);
+    }
+
+    // 2b. Memory-bound Decode GEMV (L2-cold GDDR7 rotation): W4A16 NVFP4 vs W8A16 MXFP8
+    std::printf("\n=== 2b. Decode GEMV (L2-Cold GDDR7): Blackwell W4A16 NVFP4 (uint4 vec32) ===\n");
+    const GemvShape v4shapes[] = {
+        {1, 12288, 4096, "8B MLP M=1      (12288x4096)"},
+        {4, 12288, 4096, "8B Verify M=4   (12288x4096)"},
+        {1,  4096, 4096, "8B Proj M=1      (4096x4096)"},
+    };
+    for (auto [M, N, K, tag] : v4shapes) {
+        GpuArena::Scope s(arena);
+        const int32_t n_slots = 4; // rotate > 110 MB weights to stay 100% L2-cold on 32 MB L2!
+        bf16*  dA  = arena.alloc<bf16>(static_cast<size_t>(M) * K);
+        bf16*  dC  = arena.alloc<bf16>(static_cast<size_t>(M) * N);
+        float* dSc = arena.alloc<float>(4);
+        bf16*  dTmp = arena.alloc<bf16>(static_cast<size_t>(N) * K);
+        BK_CUDA_CHECK(cudaMemsetAsync(dTmp, 0x3C, static_cast<size_t>(N) * K * 2, stream));
+        std::vector<MxFp8Weight> W8_list(n_slots);
+        std::vector<NvFp4Weight> W4_list(n_slots);
+        for (int32_t sl = 0; sl < n_slots; ++sl) {
+            fp8_e4m3* q8 = arena.alloc<fp8_e4m3>(static_cast<size_t>(N) * K);
+            uint8_t*  s8 = arena.alloc<uint8_t>(mxfp8_sf_bytes(N, K));
+            quantize_weight_bf16_to_mxfp8(dTmp, q8, s8, N, K, stream);
+            W8_list[sl] = MxFp8Weight{q8, s8};
+
+            uint8_t* q4 = arena.alloc<uint8_t>(nvfp4_data_bytes(N, K));
+            uint8_t* s4 = arena.alloc<uint8_t>(nvfp4_sf_bytes(N, K));
+            float gs = quantize_weight_bf16_to_nvfp4(dTmp, q4, s4, N, K, dSc, stream);
+            W4_list[sl] = NvFp4Weight{q4, s4, gs};
+        }
+        const double bytes_mx = static_cast<double>(N) * K * 1.03125;
+        const double bytes_f4 = static_cast<double>(N) * K * 0.5625;
+        int i8 = 0, i4 = 0;
+        const double ms_mx = bench_ms(stream, 8, 64, [&]() { gemm.gemv_mxfp8_w8a16(dA, W8_list[(i8++) % n_slots], dC, M, N, K, stream); });
+        const double ms_f4 = bench_ms(stream, 8, 64, [&]() { gemm.gemv_nvfp4_w4a16(dA, W4_list[(i4++) % n_slots], dC, M, N, K, stream); });
+        std::printf("  %-30s | W8A16: %6.3f ms (%5.1f GB/s) | W4A16: %6.3f ms (%5.1f GB/s) | %.2fx\n",
+                    tag, ms_mx, bytes_mx / (ms_mx * 1e6), ms_f4, bytes_f4 / (ms_f4 * 1e6), ms_mx / ms_f4);
     }
 
     // 3. Tensor Core FlashAttention: m16n8k16.bf16 vs m16n8k32.e4m3 -> Direct MXFP8

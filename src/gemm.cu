@@ -1,5 +1,6 @@
 #include "blackwell/gemm.hpp"
 #include "blackwell/mxfp8.hpp"
+#include "blackwell/nvfp4.hpp"
 
 #include <cstdio>
 #include <stdexcept>
@@ -199,6 +200,87 @@ __global__ void gemv_bf16_kernel(
     }
 }
 
+// 128-bit uint4 W4A16 Blackwell NVFP4 Decode GEMV (32 FP4 weights/thread = 1024 K/iter, 16-bit dual UE4M3 scale load)
+template <int kM, bool kF32Out>
+__global__ void gemv_nvfp4_w4a16_vec32_kernel(
+    const bf16*    __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ W_sf,
+    float                       w_global_scale,
+    const bf16*    __restrict__ bias,
+    bf16*          __restrict__ C_bf16,
+    float*         __restrict__ C_f32,
+    int32_t                     N,
+    int32_t                     K) {
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wid;
+    if (row >= N) return;
+
+    const int k_tiles = ((K / 16) + 3) / 4;
+    const uint8_t* w_row = W + static_cast<int64_t>(row) * (K >> 1);
+
+    float acc[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+
+    for (int k_base = 0; k_base < K; k_base += 1024) {
+        const int col = k_base + lane * 32;
+        if (col < K) {
+            const int kb0 = (k_base >> 4) + lane * 2;
+            const size_t sf_off = nvfp4_sf_offset(row, kb0, k_tiles);
+            const uint16_t sf_pair = __ldg(reinterpret_cast<const uint16_t*>(W_sf + sf_off));
+            const float sf0 = nvfp4_ue4m3_to_float(static_cast<uint8_t>(sf_pair & 0xFFu));
+            const float sf1 = nvfp4_ue4m3_to_float(static_cast<uint8_t>(sf_pair >> 8));
+
+            const uint4 w32 = __ldg(reinterpret_cast<const uint4*>(w_row + (col >> 1)));
+            const uint32_t ws[4] = {w32.x, w32.y, w32.z, w32.w};
+
+            // Process 8 FP4 weights (1 uint32_t = 4 float2s = only 8 live regs, ZERO spill!) across all kM tokens
+            #pragma unroll
+            for (int widx = 0; widx < 4; ++widx) {
+                const float sf = (widx < 2) ? sf0 : sf1;
+                const uint32_t word = ws[widx];
+                const float2 t0 = unpack_e2m1x2_f2(static_cast<uint8_t>((word >>  0) & 0xFFu));
+                const float2 t1 = unpack_e2m1x2_f2(static_cast<uint8_t>((word >>  8) & 0xFFu));
+                const float2 t2 = unpack_e2m1x2_f2(static_cast<uint8_t>((word >> 16) & 0xFFu));
+                const float2 t3 = unpack_e2m1x2_f2(static_cast<uint8_t>((word >> 24) & 0xFFu));
+                const float w0 = t0.x * sf, w1 = t0.y * sf;
+                const float w2 = t1.x * sf, w3 = t1.y * sf;
+                const float w4 = t2.x * sf, w5 = t2.y * sf;
+                const float w6 = t3.x * sf, w7 = t3.y * sf;
+
+                #pragma unroll
+                for (int m = 0; m < kM; ++m) {
+                    const uint4 ra = __ldg(reinterpret_cast<const uint4*>(A + static_cast<int64_t>(m) * K + col + widx * 8));
+                    const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&ra);
+                    const float2 a0 = __bfloat1622float2(ap[0]);
+                    const float2 a1 = __bfloat1622float2(ap[1]);
+                    const float2 a2 = __bfloat1622float2(ap[2]);
+                    const float2 a3 = __bfloat1622float2(ap[3]);
+                    acc[m] = fmaf(a0.x, w0, fmaf(a0.y, w1, fmaf(a1.x, w2, fmaf(a1.y, w3, acc[m]))));
+                    acc[m] = fmaf(a2.x, w4, fmaf(a2.y, w5, fmaf(a3.x, w6, fmaf(a3.y, w7, acc[m]))));
+                }
+            }
+        }
+    }
+
+    const float b_val = (bias != nullptr) ? __bfloat162float(bias[row]) : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) {
+            const float out_v = fmaf(v, w_global_scale, b_val);
+            const int64_t out_idx = static_cast<int64_t>(m) * N + row;
+            if constexpr (kF32Out) C_f32[out_idx]  = out_v;
+            else                   C_bf16[out_idx] = __float2bfloat16_rn(out_v);
+        }
+    }
+}
+
 } // namespace
 
 GemmEngine::GemmEngine(size_t workspace_bytes) : workspace_bytes_(workspace_bytes) {
@@ -229,16 +311,23 @@ const GemmEngine::Plan& GemmEngine::get_plan(int32_t kind, int32_t M, int32_t N,
     cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)), "TRANSA");
     cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)), "TRANSB");
 
-    // kind: 0=BF16, 1=BF16->FP32, 2=MXFP8, 3=MXFP8+EPILOGUE_BIAS, 4=BF16+EPILOGUE_BIAS
+    // kind: 0=BF16, 1=BF16->FP32, 2=MXFP8, 3=MXFP8+BIAS, 4=BF16+BIAS, 5=NVFP4(host alpha), 6=NVFP4(dev alpha)
     const bool has_bias = (kind == 3 || kind == 4);
     const bool is_mxfp8 = (kind == 2 || kind == 3);
-    const cudaDataType_t in_t  = is_mxfp8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+    const bool is_nvfp4 = (kind == 5 || kind == 6);
+    const cudaDataType_t in_t  = is_nvfp4 ? CUDA_R_4F_E2M1 : (is_mxfp8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF);
     const cudaDataType_t out_t = (kind == 1) ? CUDA_R_32F : CUDA_R_16BF;
 
-    if (is_mxfp8) {
-        cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    if (is_mxfp8 || is_nvfp4) {
+        cublasLtMatmulMatrixScale_t mode = is_nvfp4
+            ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+            : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
         cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)), "A_SCALE_MODE");
         cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)), "B_SCALE_MODE");
+    }
+    if (kind == 6) {
+        cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+        cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)), "PTR_MODE");
     }
     if (has_bias) {
         cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
@@ -409,6 +498,70 @@ void GemmEngine::gemv_mxfp8_w8a16_f32out(
     else if (M == 7) gemv_mxfp8_w8a16_kernel<7, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, nullptr, nullptr, C_f32, N, K);
     else if (M == 8) gemv_mxfp8_w8a16_kernel<8, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, nullptr, nullptr, C_f32, N, K);
     else throw std::invalid_argument("gemv_mxfp8_w8a16_f32out supports M in 1..8");
+    BK_CUDA_CHECK(cudaGetLastError());
+}
+
+void GemmEngine::gemm_nvfp4_nt(
+    const uint8_t* A_fp4, const uint8_t* A_sf,
+    const uint8_t* B_fp4, const uint8_t* B_sf,
+    bf16* C, int32_t M, int32_t N, int32_t K,
+    float alpha_host, cudaStream_t stream,
+    const float* alpha_dev, const bf16* bias) const {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+
+    const int32_t kind = (alpha_dev != nullptr) ? 6 : 5;
+    const Plan& p = get_plan(kind, M, N, K);
+    cublas_check(cublasLtMatmulDescSetAttribute(
+        p.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &B_sf, sizeof(B_sf)), "NVFP4_A_SCALE_PTR");
+    cublas_check(cublasLtMatmulDescSetAttribute(
+        p.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &A_sf, sizeof(A_sf)), "NVFP4_B_SCALE_PTR");
+
+    const float beta_host = 0.0f;
+    const void* p_alpha = (alpha_dev != nullptr) ? static_cast<const void*>(alpha_dev)     : static_cast<const void*>(&alpha_host);
+    const void* p_beta  = (alpha_dev != nullptr) ? static_cast<const void*>(alpha_dev + 1) : static_cast<const void*>(&beta_host);
+
+    cublas_check(cublasLtMatmul(
+        handle_, p.op_desc, p_alpha,
+        B_fp4, p.a_desc, A_fp4, p.b_desc, p_beta,
+        C, p.c_desc, C, p.c_desc,
+        p.has_algo ? &p.algo : nullptr, workspace_, workspace_bytes_, stream), "gemm_nvfp4_nt");
+
+    if (bias != nullptr) {
+        launch_add_bias_rowwise(C, bias, M, N, stream);
+    }
+}
+
+void GemmEngine::gemv_nvfp4_w4a16(
+    const bf16* A, const NvFp4Weight& W, bf16* C,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream, const bf16* bias) const {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const int grid = (N + 3) / 4;
+    if      (M == 1) gemv_nvfp4_w4a16_vec32_kernel<1, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 2) gemv_nvfp4_w4a16_vec32_kernel<2, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 3) gemv_nvfp4_w4a16_vec32_kernel<3, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 4) gemv_nvfp4_w4a16_vec32_kernel<4, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 5) gemv_nvfp4_w4a16_vec32_kernel<5, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 6) gemv_nvfp4_w4a16_vec32_kernel<6, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 7) gemv_nvfp4_w4a16_vec32_kernel<7, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else if (M == 8) gemv_nvfp4_w4a16_vec32_kernel<8, false><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, bias, C, nullptr, N, K);
+    else throw std::invalid_argument("gemv_nvfp4_w4a16 supports M in 1..8");
+    BK_CUDA_CHECK(cudaGetLastError());
+}
+
+void GemmEngine::gemv_nvfp4_w4a16_f32out(
+    const bf16* A, const NvFp4Weight& W, float* C_f32,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream) const {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const int grid = (N + 3) / 4;
+    if      (M == 1) gemv_nvfp4_w4a16_vec32_kernel<1, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 2) gemv_nvfp4_w4a16_vec32_kernel<2, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 3) gemv_nvfp4_w4a16_vec32_kernel<3, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 4) gemv_nvfp4_w4a16_vec32_kernel<4, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 5) gemv_nvfp4_w4a16_vec32_kernel<5, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 6) gemv_nvfp4_w4a16_vec32_kernel<6, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 7) gemv_nvfp4_w4a16_vec32_kernel<7, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else if (M == 8) gemv_nvfp4_w4a16_vec32_kernel<8, true><<<grid, 128, 0, stream>>>(A, W.data, W.sf, W.global_scale, nullptr, nullptr, C_f32, N, K);
+    else throw std::invalid_argument("gemv_nvfp4_w4a16_f32out supports M in 1..8");
     BK_CUDA_CHECK(cudaGetLastError());
 }
 

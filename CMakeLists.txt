@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures (sm_120 = Blackwell GeForce/RTX 50)" FORCE)
+    set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures (sm_120a = Blackwell GeForce/RTX 50 w/ native FP4 PTX)" FORCE)
 endif()
 
 project(blackwell_kernels VERSION 0.1.0 LANGUAGES CXX CUDA)
@@ -20,6 +20,7 @@ add_library(blackwell_kernels STATIC
     src/arena.cu
     src/safetensors.cpp
     src/mxfp8.cu
+    src/nvfp4.cu
     src/gemm.cu
     src/norm.cu
     src/activation.cu

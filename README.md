@@ -1,8 +1,8 @@
 # blackwell-kernels
 
-Zero-dependency **C++20 / CUDA 20** operator library targeting **NVIDIA Blackwell (`sm_120`, RTX 50 series)** GPUs.
+Zero-dependency **C++20 / CUDA 20** operator library targeting **NVIDIA Blackwell (`sm_120a`, RTX 50 series)** GPUs.
 
-Extracted and generalized from production inference engines built for Blackwell — [`eg2-cuda`](https://github.com/mc070309/eg2-cuda) (EmbeddingGemma 2) and [`glm-ocr-cuda`](https://github.com/mc070309/glm-ocr-cuda) (GLM-OCR) — so new model backends (Transformers, VLMs, Hybrid Conv/Attention architectures) can drop in battle-tested `sm_120` kernels via CMake `add_subdirectory` or `FetchContent`.
+Extracted and generalized from production inference engines built for Blackwell — [`molmo3-cuda`](https://github.com/mc070309/molmo3-cuda) (Molmo3-8B Hybrid NVFP4+MXFP8), [`lfm3-cuda`](https://github.com/mc070309/lfm3-cuda) (LFM3-1.7B Tri-Hybrid), [`glm-ocr-cuda`](https://github.com/mc070309/glm-ocr-cuda) (GLM-OCR + MTP-3), and [`eg2-cuda`](https://github.com/mc070309/eg2-cuda) (EmbeddingGemma 2) — so new model backends can drop in battle-tested `sm_120a` kernels via CMake `add_subdirectory` or `FetchContent`.
 
 ---
 
@@ -10,8 +10,9 @@ Extracted and generalized from production inference engines built for Blackwell 
 
 | Module | Header | Highlights |
 | :--- | :--- | :--- |
+| **Blackwell Native NVFP4** | `blackwell/nvfp4.hpp` | Native **`CUDA_R_4F_E2M1` + `VEC16_UE4M3`** 16-elem micro-scaling + FP32 global scale quantizers (BF16/F32), `128×4` swizzle indexing, and `cvt.rn.f16x2.e2m1x2` unpackers |
 | **Blackwell OCP MXFP8** | `blackwell/mxfp8.hpp` | Native `VEC32_UE8M0` `128×4` swizzle indexing, 4-instruction IEEE-754 UE8M0 exponent quantizer, dynamic/static quantizers, and trailing row zero-pad |
-| **GEMM & Decode GEMV** | `blackwell/gemm.hpp` | Heuristic-cached `cuBLASLt` BF16 / MXFP8 GEMM (with `CUBLASLT_EPILOGUE_BIAS` + 2D `uint2` vectorized bias fallback) + **64-bit/128-bit vectorized W8A16 MXFP8 Decode GEMV (`M = 1..8`)** (reuses weights across speculative verify tokens, BF16 & FP32 out) |
+| **GEMM & Decode GEMV** | `blackwell/gemm.hpp` | Heuristic-cached `cuBLASLt` **BF16 / MXFP8 / NVFP4** GEMM (up to **`239.6 TF/s`**), **128-bit `uint4` W4A16 NVFP4 Decode GEMV (`347.1 GB/s` L2-cold GDDR7)**, and **W8A16 MXFP8 Decode GEMV (`M = 1..8`)** |
 | **Zero-Quant Fused Norms** | `blackwell/norm.hpp` | `RMSNorm`, Sandwich/Pre-Norm `PostNorm+Res+PreNorm` writing **MXFP8 directly** (any `dim % 32 == 0`, zero-SMEM register fast paths for `1024 / 1536 / 2048`), `LayerNorm+GELU_erf`, and `MTP ConcatNorm` |
 | **Zero-Quant Activations** | `blackwell/activation.hpp` | Fused `SwiGLU` and `GeGLU` (BF16 & direct MXFP8 output) |
 | **Tensor Core FlashAttention** | `blackwell/attention.hpp` | Hand-written PTX `mma.sync.aligned.m16n8k16.bf16` (`d=64` Bidir), **`m16n8k32.e4m3` FP8 FlashAttention (`d=64` Bidir & `d=128` Causal GQA) → direct MXFP8 output**, and **Zero-SMEM Register-Only 32-Split GQA FlashDecoding (`d=128`, `M = 1..8`, CUDA-Graph dynamic `dev_kv_offset`)** |
@@ -24,25 +25,26 @@ Extracted and generalized from production inference engines built for Blackwell 
 
 All numbers below are directly measured by `build/bench_kernels` (L2-cold GDDR7 rotation for Decode GEMV):
 
-### 1. Compute-Bound GEMM (`cuBLASLt` BF16 vs Blackwell Native MXFP8 `VEC32_UE8M0`)
+### 1. Compute-Bound GEMM (`cuBLASLt` BF16 vs MXFP8 `VEC32_UE8M0` vs NVFP4 `VEC16_UE4M3`)
 
-| Shape (`M × N × K`) | BF16 | Blackwell MXFP8 | Speedup |
+| Shape (`M × N × K`) | BF16 | Blackwell MXFP8 | **Blackwell NVFP4** | NVFP4 vs BF16 |
+| :--- | :---: | :---: | :---: | :---: |
+| `1024 × 4096 × 1024` (ViT MLP) | `34.3 TF/s` | `101.7 TF/s` | **`136.0–189.4 TF/s`** | **3.96–5.92×** |
+| `4096 × 8192 × 1024` (ViT Fused GateUp) | `31.4 TF/s` | `106.6 TF/s` | **`180.9–201.7 TF/s`** | **5.75–6.06×** |
+| `1024 × 12288 × 4096` (8B Prefill MLP) | `30.5 TF/s` | `109.7 TF/s` | **`211.9–214.8 TF/s`** | **6.35–6.94×** |
+| `2048 × 4096 × 4096` (Large 4K Square) | `31.9 TF/s` | `110.9 TF/s` | **`239.6 TF/s`** | **7.52×** |
+
+### 2. Memory-Bound Decode GEMV (L2-Cold GDDR7: BF16 vs W8A16 MXFP8 vs W4A16 NVFP4)
+
+*(Theoretical traffic: BF16 `2.00 B/param` &rarr; MXFP8 `1.03125 B/param` &rarr; NVFP4 `0.5625 B/param`.)*
+
+| Workload (`N × K`, `M`) | Baseline | Upgraded Kernel | Speedup |
 | :--- | :---: | :---: | :---: |
-| `1024 × 4096 × 1024` (ViT MLP) | 0.248 ms (`34.6 TF/s`) | **0.077 ms (`112.1 TF/s`)** | **3.24×** |
-| `4096 × 8192 × 1024` (ViT Fused GateUp) | 2.073 ms (`33.2 TF/s`) | **0.682 ms (`100.7 TF/s`)** | **3.04×** |
-| `1024 × 9216 × 1536` (LLM Prefill MLP) | 0.912 ms (`31.8 TF/s`) | **0.274 ms (`105.7 TF/s`)** | **3.33×** |
-| `2048 × 4096 × 4096` (Large 4K Square) | 1.920 ms (`35.8 TF/s`) | **0.586 ms (`117.3 TF/s`)** | **3.28×** |
-
-### 2. Memory-Bound Decode GEMV (L2-Cold GDDR7: BF16 vs Vectorized W8A16 MXFP8)
-
-*(Theoretical ceiling of `1.03125 B/param` MXFP8 vs `2.0 B/param` BF16 is `1.94×`.)*
-
-| Workload (`N × K`, `M`) | BF16 GEMV | W8A16 MXFP8 GEMV | Speedup |
-| :--- | :---: | :---: | :---: |
-| LLM MLP `9216 × 1536` (`M = 1`) | 0.081 ms (`347.5 GB/s`) | **0.045 ms (`325.1 GB/s`)** | **1.81×** |
-| MTP-3 Verify `9216 × 1536` (`M = 4`) | 0.087 ms (`324.9 GB/s`) | **0.047 ms (`311.3 GB/s`)** | **1.86×** |
-| LM Head `59392 × 1536` (`M = 1`, FP32 out) | 0.555 ms (`328.5 GB/s`) | **0.287 ms (`327.9 GB/s`)** | **1.94×** |
-| LM Head `59392 × 1536` (`M = 4`, FP32 out) | 0.553 ms (`330.1 GB/s`) | **0.304 ms (`309.2 GB/s`)** | **1.82×** |
+| LLM MLP `9216 × 1536` (`M = 1`) | BF16 `0.092 ms (306.7 GB/s)` | **W8A16 MXFP8 `0.044 ms (329.1 GB/s)`** | **2.08×** |
+| MTP-3 Verify `9216 × 1536` (`M = 4`) | BF16 `0.105 ms (268.9 GB/s)` | **W8A16 MXFP8 `0.047 ms (309.7 GB/s)`** | **2.23×** |
+| LM Head `59392 × 1536` (`M = 1`, FP32 out) | BF16 `0.535 ms (340.9 GB/s)` | **W8A16 MXFP8 `0.265 ms (355.3 GB/s)`** | **2.02×** |
+| **8B MLP `12288 × 4096` (`M = 1`)** | W8A16 `0.179 ms (289.7 GB/s)` | **W4A16 NVFP4 `0.082 ms (347.1 GB/s)`** | **2.20×** *(vs MXFP8)* |
+| **8B Proj `4096 × 4096` (`M = 1`)** | W8A16 `0.053 ms (324.9 GB/s)` | **W4A16 NVFP4 `0.030 ms (317.0 GB/s)`** | **1.79×** *(vs MXFP8)* |
 
 ### 3. PTX Tensor Core FlashAttention & Split-KV FlashDecoding
 
@@ -77,11 +79,11 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-### Run Numerical Verification Suite (20 Tests vs CPU FP32 / BF16 + CUDA Graph)
+### Run Numerical Verification Suite (23 Tests vs CPU FP32 / BF16 + CUDA Graph)
 ```powershell
 ./build/test_kernels
 ```
-All 20 tests verify exact numerical accuracy (`CosSim >= 0.9992` for MXFP8 GEMM/GEMV/Norms/SwiGLU/GeGLU, `CosSim = 0.999997` for `m16n8k16.bf16` FlashAttention, `CosSim >= 0.9985` for `m16n8k32.e4m3` FP8 FlashAttention, `MaxAbs = 0.000061` for Register-Only Split-KV FlashDecoding, and `MaxAbs = 0.000000` for CUDA-Graph dynamic `dev_kv_offset` replay).
+All 23 tests verify exact numerical accuracy (`CosSim = 0.9910` for **NVFP4 `VEC16_UE4M3` GEMM**, `CosSim = 0.9951–0.9959` for **128-bit `uint4` W4A16 NVFP4 GEMV**, `CosSim >= 0.9992` for MXFP8 GEMM/GEMV/Norms/SwiGLU/GeGLU, `CosSim = 0.999997` for `m16n8k16.bf16` FlashAttention, `CosSim >= 0.9985` for `m16n8k32.e4m3` FP8 FlashAttention, `MaxAbs = 0.000061` for Register-Only Split-KV FlashDecoding, and `MaxAbs = 0.000000` for CUDA-Graph dynamic `dev_kv_offset` replay).
 
 ### Run Microbenchmarks
 ```powershell
@@ -97,9 +99,9 @@ target_link_libraries(my_engine PRIVATE blackwell::kernels)
 ---
 
 ## Roadmap
-- Blackwell native **NVFP4 (`VEC16_UE4M3`, `m16n8k64.e2m1`)** GEMM & W4A16 Decode GEMV
-- **Gated Short Convolution (`k=7`)** & Sliding-Window Attention kernels for Hybrid models (e.g. Liquid LFM3)
-- `d=128` PTX `m16n8k16.bf16` Causal Prefill FlashAttention
+- [x] Blackwell native **NVFP4 (`VEC16_UE4M3`, `m16n8k64.e2m1`)** GEMM & 128-bit `uint4` W4A16 Decode GEMV (shipped!)
+- [ ] **Gated Short Convolution (`k=7`)** & Sliding-Window Ring-Buffer FlashDecoding (from [`lfm3-cuda`](https://github.com/mc070309/lfm3-cuda))
+- [ ] Block-Bidirectional & `d=72` PTX `m16n8k16.bf16` Prefill FlashAttention (from [`molmo3-cuda`](https://github.com/mc070309/molmo3-cuda))
 
 ---
 

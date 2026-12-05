@@ -4,6 +4,7 @@
 #include "blackwell/common.hpp"
 #include "blackwell/gemm.hpp"
 #include "blackwell/mxfp8.hpp"
+#include "blackwell/nvfp4.hpp"
 #include "blackwell/norm.hpp"
 #include "blackwell/rope.hpp"
 #include "blackwell/sampling.hpp"
@@ -440,6 +441,70 @@ int main() {
             bool ok = true;
             for (int r = 0; r < rows; ++r) ok &= (got[r] == expected[r]);
             check(ok, "GPU Argmax (4 x 59392 vocab)", ok ? 1.0 : 0.0, "Exact");
+        }
+
+        // 7. Blackwell Native NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) GEMM & 128-bit uint4 W4A16 GEMV
+        std::printf("\n=== 6. Blackwell Native NVFP4 (VEC16_UE4M3) GEMM & W4A16 GEMV ===\n");
+        {
+            GpuArena::Scope s(arena);
+            const int32_t M = 128, N = 512, K = 1024;
+            auto hA_b = rand_bf16(M * K, 701, 0.5f);
+            auto hW_b = rand_bf16(N * K, 702, 0.2f);
+            auto hB_b = rand_bf16(N,     703, 0.1f);
+
+            bf16* dA = arena.alloc<bf16>(M * K);
+            bf16* dW = arena.alloc<bf16>(N * K);
+            bf16* dB = arena.alloc<bf16>(N);
+            bf16* dC_ref = arena.alloc<bf16>(M * N);
+            bf16* dC_fp4 = arena.alloc<bf16>(M * N);
+            float* dCf_fp4 = arena.alloc<float>(4 * N);
+            float* dSc = arena.alloc<float>(4);
+            BK_CUDA_CHECK(cudaMemcpy(dA, hA_b.data(), hA_b.size() * 2, cudaMemcpyHostToDevice));
+            BK_CUDA_CHECK(cudaMemcpy(dW, hW_b.data(), hW_b.size() * 2, cudaMemcpyHostToDevice));
+            BK_CUDA_CHECK(cudaMemcpy(dB, hB_b.data(), hB_b.size() * 2, cudaMemcpyHostToDevice));
+
+            uint8_t* dA4  = arena.alloc<uint8_t>(nvfp4_data_bytes(M, K));
+            uint8_t* dAsf = arena.alloc<uint8_t>(nvfp4_sf_bytes(M, K));
+            uint8_t* dW4  = arena.alloc<uint8_t>(nvfp4_data_bytes(N, K));
+            uint8_t* dWsf = arena.alloc<uint8_t>(nvfp4_sf_bytes(N, K));
+
+            const float w_gscale = quantize_weight_bf16_to_nvfp4(dW, dW4, dWsf, N, K, dSc, stream);
+            launch_compute_nvfp4_global_scale_bf16(dA, static_cast<int64_t>(M) * K, dSc, stream);
+            launch_quantize_bf16_to_nvfp4(dA, dA4, dAsf, dSc, 1.0f, M, M, K, stream);
+            float a_gscale = 1.0f;
+            BK_CUDA_CHECK(cudaMemcpyAsync(&a_gscale, dSc, sizeof(float), cudaMemcpyDeviceToHost, stream));
+            BK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            gemm.gemm_bf16_nt(dA, dW, dC_ref, M, N, K, stream, dB);
+            gemm.gemm_nvfp4_nt(dA4, dAsf, dW4, dWsf, dC_fp4, M, N, K, a_gscale * w_gscale, stream, nullptr, dB);
+            BK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<bf16> hRef(M * N), hOut(M * N);
+            BK_CUDA_CHECK(cudaMemcpy(hRef.data(), dC_ref, hRef.size() * 2, cudaMemcpyDeviceToHost));
+            BK_CUDA_CHECK(cudaMemcpy(hOut.data(), dC_fp4, hOut.size() * 2, cudaMemcpyDeviceToHost));
+            check(cos_sim(bf16_to_f32(hRef), bf16_to_f32(hOut)) > 0.985,
+                  "NVFP4 cuBLASLt GEMM (VEC16_UE4M3 + Bias)", cos_sim(bf16_to_f32(hRef), bf16_to_f32(hOut)), "CosSim");
+
+            NvFp4Weight w4{dW4, dWsf, w_gscale};
+            gemm.gemv_nvfp4_w4a16(dA, w4, dC_fp4, 1, N, K, stream, dB);
+            gemm.gemv_nvfp4_w4a16_f32out(dA, w4, dCf_fp4, 4, N, K, stream);
+            BK_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<bf16> hG1(N);
+            BK_CUDA_CHECK(cudaMemcpy(hG1.data(), dC_fp4, N * 2, cudaMemcpyDeviceToHost));
+            std::vector<float> ref1(N);
+            for (int i = 0; i < N; ++i) ref1[i] = __bfloat162float(hRef[i]);
+            check(cos_sim(ref1, bf16_to_f32(hG1)) > 0.990,
+                  "NVFP4 W4A16 uint4 vec32 GEMV (M=1, BF16+Bias)", cos_sim(ref1, bf16_to_f32(hG1)), "CosSim");
+
+            gemm.gemm_bf16_nt_f32out(dA, dW, dCf_fp4 + 0, 4, N, K, stream); // compare vs fresh f32out
+            std::vector<float> ref4(4 * N), got4(4 * N);
+            BK_CUDA_CHECK(cudaMemcpy(ref4.data(), dCf_fp4, 4 * N * 4, cudaMemcpyDeviceToHost));
+            gemm.gemv_nvfp4_w4a16_f32out(dA, w4, dCf_fp4, 4, N, K, stream);
+            BK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            BK_CUDA_CHECK(cudaMemcpy(got4.data(), dCf_fp4, 4 * N * 4, cudaMemcpyDeviceToHost));
+            check(cos_sim(ref4, got4) > 0.990,
+                  "NVFP4 W4A16 uint4 vec32 GEMV (M=4, FP32 out)", cos_sim(ref4, got4), "CosSim");
         }
 
         cudaStreamDestroy(stream);
