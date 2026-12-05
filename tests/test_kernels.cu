@@ -389,7 +389,7 @@ int main() {
             check(cp > 0.995, "Causal GQA Prefill m16n8k32.e4m3->MXFP8 d=128", cp, "CosSim");
 
             // Split-KV FlashDecoding M=4 at kv_offset = M_pre - 4 vs exact non-split
-            float* split_scr = arena.alloc<float>(4 * Hq * 16 * 130);
+            float* split_scr = arena.alloc<float>(4 * Hq * 32 * 130);
             bf16*  dSplitOut = arena.alloc<bf16>(4 * Hq * d);
             bf16*  dNoSplit  = arena.alloc<bf16>(4 * Hq * d);
             launch_causal_gqa_bf16(dQ + (M_pre - 4) * Hq * d, dKc, dVc, dSplitOut, split_scr, 4, M_pre - 4, Hq, Hkv, d, scale, stream);
@@ -399,7 +399,27 @@ int main() {
             BK_CUDA_CHECK(cudaMemcpy(hSp.data(), dSplitOut, hSp.size() * 2, cudaMemcpyDeviceToHost));
             BK_CUDA_CHECK(cudaMemcpy(hNs.data(), dNoSplit,  hNs.size() * 2, cudaMemcpyDeviceToHost));
             double ma = max_abs(bf16_to_f32(hSp), bf16_to_f32(hNs));
-            check(ma < 0.02, "Split-KV FlashDecoding (M=4, GQA 16Q/8KV)", ma, "MaxAbs");
+            check(ma < 0.02, "Register-Only Split-KV FlashDecoding (M=4, GQA 16Q/8KV)", ma, "MaxAbs");
+
+            // Dynamic dev_kv_offset inside a Zero-Recapture CUDA Graph!
+            int32_t* dKvOff = arena.alloc<int32_t>(1);
+            int32_t  hKvOff = M_pre - 4;
+            BK_CUDA_CHECK(cudaMemcpy(dKvOff, &hKvOff, sizeof(int32_t), cudaMemcpyHostToDevice));
+            bf16* dGraphOut = arena.alloc<bf16>(4 * Hq * d);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            BK_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch_causal_gqa_bf16(dQ + (M_pre - 4) * Hq * d, dKc, dVc, dGraphOut, split_scr, 4, 0, Hq, Hkv, d, scale, stream, dKvOff);
+            BK_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            BK_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+            BK_CUDA_CHECK(cudaGraphDestroy(graph));
+            BK_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+            BK_CUDA_CHECK(cudaStreamSynchronize(stream));
+            BK_CUDA_CHECK(cudaGraphExecDestroy(exec));
+            std::vector<bf16> hGr(4 * Hq * d);
+            BK_CUDA_CHECK(cudaMemcpy(hGr.data(), dGraphOut, hGr.size() * 2, cudaMemcpyDeviceToHost));
+            double ma_g = max_abs(bf16_to_f32(hGr), bf16_to_f32(hNs));
+            check(ma_g < 0.02, "CUDA-Graph Dynamic dev_kv_offset FlashDecoding (M=4)", ma_g, "MaxAbs");
         }
 
         // 6. Sampling: GPU Argmax (vocab=59392)

@@ -11,18 +11,18 @@ Extracted and generalized from production inference engines built for Blackwell 
 | Module | Header | Highlights |
 | :--- | :--- | :--- |
 | **Blackwell OCP MXFP8** | `blackwell/mxfp8.hpp` | Native `VEC32_UE8M0` `128×4` swizzle indexing, 4-instruction IEEE-754 UE8M0 exponent quantizer, dynamic/static quantizers, and trailing row zero-pad |
-| **GEMM & Decode GEMV** | `blackwell/gemm.hpp` | Heuristic-cached `cuBLASLt` BF16 / MXFP8 GEMM + **64-bit/128-bit vectorized W8A16 MXFP8 Decode GEMV (`M = 1..8`)** (reuses weights across speculative verify tokens, BF16 & FP32 out) |
+| **GEMM & Decode GEMV** | `blackwell/gemm.hpp` | Heuristic-cached `cuBLASLt` BF16 / MXFP8 GEMM (with `CUBLASLT_EPILOGUE_BIAS` + 2D `uint2` vectorized bias fallback) + **64-bit/128-bit vectorized W8A16 MXFP8 Decode GEMV (`M = 1..8`)** (reuses weights across speculative verify tokens, BF16 & FP32 out) |
 | **Zero-Quant Fused Norms** | `blackwell/norm.hpp` | `RMSNorm`, Sandwich/Pre-Norm `PostNorm+Res+PreNorm` writing **MXFP8 directly** (any `dim % 32 == 0`, zero-SMEM register fast paths for `1024 / 1536 / 2048`), `LayerNorm+GELU_erf`, and `MTP ConcatNorm` |
 | **Zero-Quant Activations** | `blackwell/activation.hpp` | Fused `SwiGLU` and `GeGLU` (BF16 & direct MXFP8 output) |
-| **Tensor Core FlashAttention** | `blackwell/attention.hpp` | Hand-written PTX `mma.sync.aligned.m16n8k16.bf16` (`d=64` Bidir), **`m16n8k32.e4m3` FP8 FlashAttention (`d=64` Bidir & `d=128` Causal GQA) → direct MXFP8 output**, and **Split-KV FlashDecoding (`d=128` GQA, `M = 1..8`)** |
-| **2D / 3D RoPE + KV Write** | `blackwell/rope.hpp` | 2D Axial Split-Half RoPE (with optional `q_norm`/`k_norm`, BF16 & FP8) and 1D/3D Interleaved M-RoPE + direct KV Cache scatter |
-| **Memory & IO Primitives** | `blackwell/arena.hpp`, `safetensors.hpp`, `sampling.hpp` | Zero-fragmentation RAII `GpuArena` bump allocator, zero-dependency C++20 Safetensors reader (BF16/F16/F32), embedding lookup, and fast GPU FP32 argmax |
+| **Tensor Core FlashAttention** | `blackwell/attention.hpp` | Hand-written PTX `mma.sync.aligned.m16n8k16.bf16` (`d=64` Bidir), **`m16n8k32.e4m3` FP8 FlashAttention (`d=64` Bidir & `d=128` Causal GQA) → direct MXFP8 output**, and **Zero-SMEM Register-Only 32-Split GQA FlashDecoding (`d=128`, `M = 1..8`, CUDA-Graph dynamic `dev_kv_offset`)** |
+| **2D / 3D RoPE + KV Write** | `blackwell/rope.hpp` | **Zero-SMEM Register-Only** 2D Axial Split-Half RoPE (`d=64`, optional `q_norm`/`k_norm`, BF16 & FP8) and 1D/3D Interleaved M-RoPE + `uint2` KV Cache scatter (CUDA-Graph dynamic `dev_kv_offset`) |
+| **Memory & IO Primitives** | `blackwell/arena.hpp`, `safetensors.hpp`, `sampling.hpp` | Zero-fragmentation RAII `GpuArena` bump allocator, zero-dependency C++20 Safetensors reader (BF16/F16/F32), embedding lookup, and **2-stage multi-SM `float4` GPU argmax** (CUDA-Graph safe) |
 
 ---
 
 ## Microbenchmarks (NVIDIA GeForce RTX 5060 Laptop GPU, Blackwell `sm_120`, 26 SMs, 8 GB GDDR7)
 
-All numbers below are directly measured by `build/bench_kernels` (L2-cold HBM rotation for Decode GEMV):
+All numbers below are directly measured by `build/bench_kernels` (L2-cold GDDR7 rotation for Decode GEMV):
 
 ### 1. Compute-Bound GEMM (`cuBLASLt` BF16 vs Blackwell Native MXFP8 `VEC32_UE8M0`)
 
@@ -33,7 +33,7 @@ All numbers below are directly measured by `build/bench_kernels` (L2-cold HBM ro
 | `1024 × 9216 × 1536` (LLM Prefill MLP) | 0.912 ms (`31.8 TF/s`) | **0.274 ms (`105.7 TF/s`)** | **3.33×** |
 | `2048 × 4096 × 4096` (Large 4K Square) | 1.920 ms (`35.8 TF/s`) | **0.586 ms (`117.3 TF/s`)** | **3.28×** |
 
-### 2. Memory-Bound Decode GEMV (L2-Cold HBM: BF16 vs Vectorized W8A16 MXFP8)
+### 2. Memory-Bound Decode GEMV (L2-Cold GDDR7: BF16 vs Vectorized W8A16 MXFP8)
 
 *(Theoretical ceiling of `1.03125 B/param` MXFP8 vs `2.0 B/param` BF16 is `1.94×`.)*
 
@@ -50,16 +50,18 @@ All numbers below are directly measured by `build/bench_kernels` (L2-cold HBM ro
 | :--- | :--- | :---: | :---: |
 | `bidir_flash_attn_bf16` (`m16n8k16.bf16`) | `d=64, H=16, N=4096` | 2.610 ms (`26.3 TF/s`) | 1.00× |
 | `bidir_flash_attn_fp8_mxfp8_out` (`m16n8k32.e4m3`) | `d=64, H=16, N=4096` (emits MXFP8 directly) | **2.050 ms (`33.5 TF/s`)** | **1.27×** |
-| `causal_gqa_bf16` (Split-KV FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=1` | 0.073 ms (`228.5 GB/s`) | — |
-| `causal_gqa_bf16` (Split-KV FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=4` (MTP-3) | **0.097 ms (`694.0 eff GB/s`)** | — |
+| `causal_gqa_bf16` (Reg-Only 32-Split FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=1` | **0.044 ms (`378.1 GB/s`)** | **1.66×** vs 8-split |
+| `causal_gqa_bf16` (Reg-Only 32-Split FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=4` (MTP-3) | **0.084 ms (`798.0 eff GB/s`)** | **1.15×** vs 8-split |
 
-### 4. Zero-Quantization Fused Norm & Activation Kernels (`N = 4096`)
+### 4. Zero-Quantization Fused Norm, Activation, RoPE & Sampling Kernels (`N = 4096`)
 
 | Kernel | Shape | Latency | Effective Bandwidth |
 | :--- | :---: | :---: | :---: |
 | `postnorm_res_prenorm_mxfp8` (Sandwich Norm → MXFP8) | `4096 × 1536` | **0.066 ms** | **674.3 GB/s** |
 | `fused_swiglu_mxfp8` (`SiLU(gate)*up` → MXFP8) | `4096 × 4608` | **0.285 ms** | **333.7 GB/s** |
 | `fused_geglu_mxfp8` (`GELU_tanh(gate)*up` → MXFP8) | `4096 × 4608` | **0.285 ms** | **333.7 GB/s** |
+| `vision_qkv_rope_fp8` (Zero-SMEM Register-Only `d=64`) | `4096 × 3072` | **0.187 ms** | **202.3 GB/s** |
+| `argmax_f32` (2-Stage Multi-SM `float4`, `M=4`) | `4 × 59392` | **16.2 μs** *(2.0 μs GPU in CUDA Graph)* | **58.5 GB/s** |
 
 ---
 
@@ -75,11 +77,11 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-### Run Numerical Verification Suite (19 Tests vs CPU FP32 / BF16)
+### Run Numerical Verification Suite (20 Tests vs CPU FP32 / BF16 + CUDA Graph)
 ```powershell
 ./build/test_kernels
 ```
-All 19 tests verify exact numerical accuracy (`CosSim >= 0.9992` for MXFP8 GEMM/GEMV/Norms/SwiGLU/GeGLU, `CosSim = 0.999997` for `m16n8k16.bf16` FlashAttention, `CosSim >= 0.9985` for `m16n8k32.e4m3` FP8 FlashAttention, `MaxAbs < 1e-5` for Split-KV FlashDecoding).
+All 20 tests verify exact numerical accuracy (`CosSim >= 0.9992` for MXFP8 GEMM/GEMV/Norms/SwiGLU/GeGLU, `CosSim = 0.999997` for `m16n8k16.bf16` FlashAttention, `CosSim >= 0.9985` for `m16n8k32.e4m3` FP8 FlashAttention, `MaxAbs = 0.000061` for Register-Only Split-KV FlashDecoding, and `MaxAbs = 0.000000` for CUDA-Graph dynamic `dev_kv_offset` replay).
 
 ### Run Microbenchmarks
 ```powershell

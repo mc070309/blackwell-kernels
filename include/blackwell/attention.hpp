@@ -34,22 +34,24 @@ void launch_bidir_flash_attn_fp8_mxfp8_out(
     float           attn_scale,
     cudaStream_t    stream);
 
-// Causal GQA Attention (d=128): auto-routes M<=8 to Split-KV FlashDecoding (saturates all SMs at B=1!),
-// and M>8 to BF16 causal online-softmax attention.
-// split_scratch must hold at least M * num_heads * 16 * (128 + 2) floats when M <= 8.
+// Causal GQA Attention (d=128): auto-routes M<=8 to Register-Only Zero-SMEM Split-KV FlashDecoding
+// (32 splits, 8x KV reuse at M=4 for GQA 2:1!), and M>8 to BF16 causal online-softmax attention.
+// split_scratch must hold at least M * num_heads * 32 * (128 + 2) floats when M <= 8.
+// Pass dev_kv_offset != nullptr for Zero-Recapture CUDA Graph capture (reads kv_offset on device!).
 void launch_causal_gqa_bf16(
-    const bf16*  q,
-    const bf16*  k_cache,
-    const bf16*  v_cache,
-    bf16*        out,
-    float*       split_scratch,
-    int32_t      M,
-    int32_t      kv_offset,
-    int32_t      num_heads,
-    int32_t      num_kv_heads,
-    int32_t      head_dim,
-    float        attn_scale,
-    cudaStream_t stream);
+    const bf16*    q,
+    const bf16*    k_cache,
+    const bf16*    v_cache,
+    bf16*          out,
+    float*         split_scratch,
+    int32_t        M,
+    int32_t        kv_offset,
+    int32_t        num_heads,
+    int32_t        num_kv_heads,
+    int32_t        head_dim,
+    float          attn_scale,
+    cudaStream_t   stream,
+    const int32_t* dev_kv_offset = nullptr);
 
 // Causal GQA Prefill FlashAttention (d=128): Blackwell PTX mma.sync.aligned.m16n8k32.e4m3 FP8 -> Direct MXFP8 output!
 void launch_causal_gqa_prefill_fp8_mxfp8_out(

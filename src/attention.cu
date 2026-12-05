@@ -630,27 +630,166 @@ __global__ void quantize_heads_bf16_to_fp8_kernel(
 }
 
 // =============================================================================
-// 4. Split-KV FlashDecoding (d=128 GQA, M=1..8)
+// 4. Register-Only Zero-SMEM Split-KV FlashDecoding (d=128 GQA, M=1..8)
+//    - kMaxSplits = 32 -> 8 * 32 = 256 blocks for full GDDR7 saturation!
+//    - For GQA 2:1 (Hq = 2*Hkv), M=1..4: 1 warp holds all 2*M queries in compact
+//      uint2 registers, reading K/V strictly ONCE from GDDR7 (8x reuse at M=4!).
+//    - Split into branchless bulk loop (t < kv_offset) + tiny causal tail.
+//    - 100% static CUDA Graph compatible via device-side `dev_kv_offset`!
 // =============================================================================
-constexpr int kMaxSplits = 8;
+constexpr int kMaxSplits = 32;
+
+template <int kM, int kWarps>
+__global__ void flash_decoding_reg_gqa2_kernel(
+    const bf16*    __restrict__ q,
+    const bf16*    __restrict__ k_cache,
+    const bf16*    __restrict__ v_cache,
+    float*         __restrict__ scratch,
+    int32_t                     kv_offset_imm,
+    const int32_t* __restrict__ dev_kv_offset,
+    int32_t                     num_kv_heads,
+    int32_t                     num_splits,
+    float                       attn_scale) {
+
+    static_assert(kWarps == 1 || kWarps == 2, "kWarps must be 1 or 2");
+    constexpr int kQPerWarp = (kWarps == 1) ? (2 * kM) : kM;
+
+    const int hkv  = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int wid  = (kWarps == 1) ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int num_heads = num_kv_heads * 2;
+
+    const int32_t kv_offset = (dev_kv_offset != nullptr) ? *dev_kv_offset : kv_offset_imm;
+    const int32_t max_kv    = kv_offset + kM;
+    const int32_t chunk     = (max_kv + num_splits - 1) / num_splits;
+    const int32_t t0        = sp * chunk;
+    const int32_t t1        = min(max_kv, t0 + chunk);
+
+    if (t0 >= t1) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int u = 0; u < kQPerWarp; ++u) {
+                const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+                const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+                float* slot = scratch + ((static_cast<int64_t>(m_idx) * num_heads + hq) * num_splits + sp) * 130;
+                slot[0] = -1e30f;
+                slot[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    uint2 q_raw[kQPerWarp];
+    float o0[kQPerWarp], o1[kQPerWarp], o2[kQPerWarp], o3[kQPerWarp];
+    float m_run[kQPerWarp], l_run[kQPerWarp];
+
+    #pragma unroll
+    for (int u = 0; u < kQPerWarp; ++u) {
+        const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+        const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+        const bf16* q_ptr = q + (static_cast<int64_t>(m_idx) * num_heads + hq) * 128 + lane * 4;
+        q_raw[u] = __ldg(reinterpret_cast<const uint2*>(q_ptr));
+        o0[u] = o1[u] = o2[u] = o3[u] = 0.0f;
+        m_run[u] = -1e30f;
+        l_run[u] = 0.0f;
+    }
+
+    const int64_t kv_stride = static_cast<int64_t>(num_kv_heads) * 128;
+    const int64_t head_off  = static_cast<int64_t>(hkv) * 128 + lane * 4;
+
+    const int32_t t_bulk_end = min(t1, kv_offset);
+    for (int32_t t = t0; t < t_bulk_end; ++t) {
+        const int64_t kv_off = static_cast<int64_t>(t) * kv_stride + head_off;
+        const uint2 rk = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off));
+        const uint2 rv = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off));
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&rk);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const float2 k01 = __bfloat1622float2(kp[0]), k23 = __bfloat1622float2(kp[1]);
+        const float2 v01 = __bfloat1622float2(vp[0]), v23 = __bfloat1622float2(vp[1]);
+
+        #pragma unroll
+        for (int u = 0; u < kQPerWarp; ++u) {
+            const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q_raw[u]);
+            const float2 q01 = __bfloat1622float2(qp[0]);
+            const float2 q23 = __bfloat1622float2(qp[1]);
+            const float dot = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, q23.y * k23.y)));
+            const float score = warp_sum(dot) * attn_scale;
+            const float m_new = fmaxf(m_run[u], score);
+            const float alpha = __expf(m_run[u] - m_new);
+            const float p     = __expf(score - m_new);
+            l_run[u] = l_run[u] * alpha + p;
+            o0[u] = fmaf(o0[u], alpha, p * v01.x);
+            o1[u] = fmaf(o1[u], alpha, p * v01.y);
+            o2[u] = fmaf(o2[u], alpha, p * v23.x);
+            o3[u] = fmaf(o3[u], alpha, p * v23.y);
+            m_run[u] = m_new;
+        }
+    }
+
+    for (int32_t t = max(t0, kv_offset); t < t1; ++t) {
+        const int64_t kv_off = static_cast<int64_t>(t) * kv_stride + head_off;
+        const uint2 rk = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off));
+        const uint2 rv = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off));
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&rk);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const float2 k01 = __bfloat1622float2(kp[0]), k23 = __bfloat1622float2(kp[1]);
+        const float2 v01 = __bfloat1622float2(vp[0]), v23 = __bfloat1622float2(vp[1]);
+
+        #pragma unroll
+        for (int u = 0; u < kQPerWarp; ++u) {
+            const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+            if (t <= kv_offset + m_idx) {
+                const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q_raw[u]);
+                const float2 q01 = __bfloat1622float2(qp[0]);
+                const float2 q23 = __bfloat1622float2(qp[1]);
+                const float dot = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, q23.y * k23.y)));
+                const float score = warp_sum(dot) * attn_scale;
+                const float m_new = fmaxf(m_run[u], score);
+                const float alpha = __expf(m_run[u] - m_new);
+                const float p     = __expf(score - m_new);
+                l_run[u] = l_run[u] * alpha + p;
+                o0[u] = fmaf(o0[u], alpha, p * v01.x);
+                o1[u] = fmaf(o1[u], alpha, p * v01.y);
+                o2[u] = fmaf(o2[u], alpha, p * v23.x);
+                o3[u] = fmaf(o3[u], alpha, p * v23.y);
+                m_run[u] = m_new;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int u = 0; u < kQPerWarp; ++u) {
+        const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+        const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+        float* slot = scratch + ((static_cast<int64_t>(m_idx) * num_heads + hq) * num_splits + sp) * 130;
+        if (lane == 0) { slot[0] = m_run[u]; slot[1] = l_run[u]; }
+        slot[2 + lane * 4 + 0] = o0[u];
+        slot[2 + lane * 4 + 1] = o1[u];
+        slot[2 + lane * 4 + 2] = o2[u];
+        slot[2 + lane * 4 + 3] = o3[u];
+    }
+}
 
 __global__ void flash_decoding_split_kernel(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ k_cache,
-    const bf16* __restrict__ v_cache,
-    float*      __restrict__ scratch,
-    int32_t                  M,
-    int32_t                  kv_offset,
-    int32_t                  num_heads,
-    int32_t                  num_kv_heads,
-    int32_t                  num_splits,
-    float                    attn_scale) {
+    const bf16*    __restrict__ q,
+    const bf16*    __restrict__ k_cache,
+    const bf16*    __restrict__ v_cache,
+    float*         __restrict__ scratch,
+    int32_t                     M,
+    int32_t                     kv_offset_imm,
+    const int32_t* __restrict__ dev_kv_offset,
+    int32_t                     num_heads,
+    int32_t                     num_kv_heads,
+    int32_t                     num_splits,
+    float                       attn_scale) {
 
     const int q_idx = blockIdx.x;
     const int hq    = blockIdx.y;
     const int sp    = blockIdx.z;
     const int lane  = threadIdx.x;
 
+    const int32_t kv_offset = (dev_kv_offset != nullptr) ? *dev_kv_offset : kv_offset_imm;
     const int hkv    = hq / (num_heads / num_kv_heads);
     const int kv_len = kv_offset + q_idx + 1;
     const int chunk  = (kv_len + num_splits - 1) / num_splits;
@@ -771,15 +910,31 @@ void launch_bidir_flash_attn_fp8_mxfp8_out(
 void launch_causal_gqa_bf16(
     const bf16* q, const bf16* k_cache, const bf16* v_cache, bf16* out, float* split_scratch,
     int32_t M, int32_t kv_offset, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim,
-    float attn_scale, cudaStream_t stream) {
+    float attn_scale, cudaStream_t stream, const int32_t* dev_kv_offset) {
     if (M <= 0) return;
     if (head_dim != 128) throw std::invalid_argument("launch_causal_gqa_bf16 expects head_dim == 128");
 
-    const int32_t total_kv = kv_offset + M;
-    if (M <= 8 && total_kv >= 64 && split_scratch != nullptr) {
-        const int32_t num_splits = std::min(kMaxSplits, std::max(1, total_kv / 64));
-        flash_decoding_split_kernel<<<dim3(M, num_heads, num_splits), 32, 0, stream>>>(
-            q, k_cache, v_cache, split_scratch, M, kv_offset, num_heads, num_kv_heads, num_splits, attn_scale);
+    const bool use_split = (M <= 8) && (split_scratch != nullptr) &&
+                           (dev_kv_offset != nullptr || (kv_offset + M) >= 64);
+    if (use_split) {
+        const int32_t num_splits = (dev_kv_offset != nullptr)
+            ? kMaxSplits
+            : std::min(kMaxSplits, std::max(1, (kv_offset + M) / 64));
+
+        if (num_heads == 2 * num_kv_heads) {
+            dim3 g1(num_kv_heads, num_splits);
+            if      (M == 1) flash_decoding_reg_gqa2_kernel<1, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 2) flash_decoding_reg_gqa2_kernel<2, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 3) flash_decoding_reg_gqa2_kernel<3, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 4) flash_decoding_reg_gqa2_kernel<4, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 5) flash_decoding_reg_gqa2_kernel<5, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 6) flash_decoding_reg_gqa2_kernel<6, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 7) flash_decoding_reg_gqa2_kernel<7, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else             flash_decoding_reg_gqa2_kernel<8, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+        } else {
+            flash_decoding_split_kernel<<<dim3(M, num_heads, num_splits), 32, 0, stream>>>(
+                q, k_cache, v_cache, split_scratch, M, kv_offset, dev_kv_offset, num_heads, num_kv_heads, num_splits, attn_scale);
+        }
         flash_decoding_merge_kernel<<<dim3(M, num_heads), 32, 0, stream>>>(split_scratch, out, num_heads, num_splits);
     } else {
         dim3 grid((M + 3) / 4, num_heads);

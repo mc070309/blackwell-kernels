@@ -16,16 +16,49 @@ inline void cublas_check(cublasStatus_t st, const char* msg) {
     }
 }
 
-__global__ void add_bias_rowwise_kernel(
+// Vectorized 2D rowwise bias add (4 BF16s/thread via uint2 + __hadd2, zero modulo!)
+__global__ void add_bias_rowwise_vec4_kernel(
     bf16*       __restrict__ y,
     const bf16* __restrict__ bias,
     int32_t                  rows,
     int32_t                  cols) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t tot = static_cast<int64_t>(rows) * cols;
-    if (idx >= tot) return;
-    const int32_t c = static_cast<int32_t>(idx % cols);
-    y[idx] = __float2bfloat16_rn(__bfloat162float(y[idx]) + __bfloat162float(bias[c]));
+    const int32_t col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int32_t row = blockIdx.y;
+    if (row >= rows || col >= cols) return;
+    const int64_t off = static_cast<int64_t>(row) * cols + col;
+    const uint2 ry = *reinterpret_cast<const uint2*>(y + off);
+    const uint2 rb = __ldg(reinterpret_cast<const uint2*>(bias + col));
+    const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&ry);
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&rb);
+    __nv_bfloat162 o0 = __hadd2(yp[0], bp[0]);
+    __nv_bfloat162 o1 = __hadd2(yp[1], bp[1]);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(y + off) = out;
+}
+
+__global__ void add_bias_rowwise_scalar_kernel(
+    bf16*       __restrict__ y,
+    const bf16* __restrict__ bias,
+    int32_t                  rows,
+    int32_t                  cols) {
+    const int32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t row = blockIdx.y;
+    if (row >= rows || col >= cols) return;
+    const int64_t idx = static_cast<int64_t>(row) * cols + col;
+    y[idx] = __float2bfloat16_rn(__bfloat162float(y[idx]) + __bfloat162float(bias[col]));
+}
+
+inline void launch_add_bias_rowwise(bf16* y, const bf16* bias, int32_t rows, int32_t cols, cudaStream_t stream) {
+    if ((cols & 3) == 0) {
+        dim3 grid(((cols / 4) + 255) / 256, rows);
+        add_bias_rowwise_vec4_kernel<<<grid, 256, 0, stream>>>(y, bias, rows, cols);
+    } else {
+        dim3 grid((cols + 255) / 256, rows);
+        add_bias_rowwise_scalar_kernel<<<grid, 256, 0, stream>>>(y, bias, rows, cols);
+    }
+    BK_CUDA_CHECK(cudaGetLastError());
 }
 
 // 64-bit weight + 128-bit activation vectorized Blackwell W8A16 Decode GEMV.
@@ -196,13 +229,22 @@ const GemmEngine::Plan& GemmEngine::get_plan(int32_t kind, int32_t M, int32_t N,
     cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)), "TRANSA");
     cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)), "TRANSB");
 
-    const cudaDataType_t in_t  = (kind == 2) ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+    // kind: 0=BF16, 1=BF16->FP32, 2=MXFP8, 3=MXFP8+EPILOGUE_BIAS, 4=BF16+EPILOGUE_BIAS
+    const bool has_bias = (kind == 3 || kind == 4);
+    const bool is_mxfp8 = (kind == 2 || kind == 3);
+    const cudaDataType_t in_t  = is_mxfp8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
     const cudaDataType_t out_t = (kind == 1) ? CUDA_R_32F : CUDA_R_16BF;
 
-    if (kind == 2) {
+    if (is_mxfp8) {
         cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
         cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)), "A_SCALE_MODE");
         cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)), "B_SCALE_MODE");
+    }
+    if (has_bias) {
+        cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+        cudaDataType_t bias_t = CUDA_R_16BF;
+        cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)), "EPILOGUE_BIAS");
+        cublas_check(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_t, sizeof(bias_t)), "BIAS_TYPE");
     }
 
     cublas_check(cublasLtMatrixLayoutCreate(&p.a_desc, in_t,  K, N, K), "a_desc");
@@ -244,8 +286,22 @@ void GemmEngine::gemm_bf16_nt(
         return;
     }
 
-    const Plan& p = get_plan(0, M, N, K);
     const float alpha = 1.0f, beta = 0.0f;
+    if (bias != nullptr) {
+        const Plan& pb = get_plan(4, M, N, K);
+        if (pb.has_algo) {
+            cublas_check(cublasLtMatmulDescSetAttribute(
+                pb.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "BIAS_PTR");
+            cublas_check(cublasLtMatmul(
+                handle_, pb.op_desc, &alpha,
+                B, pb.a_desc, A, pb.b_desc, &beta,
+                C, pb.c_desc, C, pb.c_desc,
+                &pb.algo, workspace_, workspace_bytes_, stream), "gemm_bf16_nt_bias");
+            return;
+        }
+    }
+
+    const Plan& p = get_plan(0, M, N, K);
     cublas_check(cublasLtMatmul(
         handle_, p.op_desc, &alpha,
         B, p.a_desc, A, p.b_desc, &beta,
@@ -253,9 +309,7 @@ void GemmEngine::gemm_bf16_nt(
         p.has_algo ? &p.algo : nullptr, workspace_, workspace_bytes_, stream), "gemm_bf16_nt");
 
     if (bias != nullptr) {
-        const int64_t tot = static_cast<int64_t>(M) * N;
-        add_bias_rowwise_kernel<<<static_cast<int>((tot + 255) / 256), 256, 0, stream>>>(C, bias, M, N);
-        BK_CUDA_CHECK(cudaGetLastError());
+        launch_add_bias_rowwise(C, bias, M, N, stream);
     }
 }
 
@@ -288,13 +342,31 @@ void GemmEngine::gemm_mxfp8_nt(
     const fp8_e4m3* B, const uint8_t* B_sf,
     bf16* C, int32_t M, int32_t N, int32_t K, cudaStream_t stream, const bf16* bias) const {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (bias != nullptr) {
+        const Plan& pb = get_plan(3, M, N, K);
+        if (pb.has_algo) {
+            cublas_check(cublasLtMatmulDescSetAttribute(
+                pb.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &B_sf, sizeof(B_sf)), "A_SCALE_PTR");
+            cublas_check(cublasLtMatmulDescSetAttribute(
+                pb.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &A_sf, sizeof(A_sf)), "B_SCALE_PTR");
+            cublas_check(cublasLtMatmulDescSetAttribute(
+                pb.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "BIAS_PTR");
+            cublas_check(cublasLtMatmul(
+                handle_, pb.op_desc, &alpha,
+                B, pb.a_desc, A, pb.b_desc, &beta,
+                C, pb.c_desc, C, pb.c_desc,
+                &pb.algo, workspace_, workspace_bytes_, stream), "gemm_mxfp8_nt_bias");
+            return;
+        }
+    }
+
     const Plan& p = get_plan(2, M, N, K);
     cublas_check(cublasLtMatmulDescSetAttribute(
         p.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &B_sf, sizeof(B_sf)), "A_SCALE_PTR");
     cublas_check(cublasLtMatmulDescSetAttribute(
         p.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &A_sf, sizeof(A_sf)), "B_SCALE_PTR");
 
-    const float alpha = 1.0f, beta = 0.0f;
     cublas_check(cublasLtMatmul(
         handle_, p.op_desc, &alpha,
         B, p.a_desc, A, p.b_desc, &beta,
@@ -302,9 +374,7 @@ void GemmEngine::gemm_mxfp8_nt(
         p.has_algo ? &p.algo : nullptr, workspace_, workspace_bytes_, stream), "gemm_mxfp8_nt");
 
     if (bias != nullptr) {
-        const int64_t tot = static_cast<int64_t>(M) * N;
-        add_bias_rowwise_kernel<<<static_cast<int>((tot + 255) / 256), 256, 0, stream>>>(C, bias, M, N);
-        BK_CUDA_CHECK(cudaGetLastError());
+        launch_add_bias_rowwise(C, bias, M, N, stream);
     }
 }
 

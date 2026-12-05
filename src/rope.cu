@@ -18,6 +18,94 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+// Fast Zero-SMEM Register-Only Vision QKV + optional QK-RMSNorm + 2D Axial Split-Half RoPE (d=64).
+// 4 warps/block (128 threads), 1 warp = 1 (token, head) -> lane i holds elements (i, i+32) directly in registers!
+template <bool kFp8Out>
+__global__ void vision_qkv_rope_d64_kernel(
+    const bf16*    __restrict__ qkv,
+    const bf16*    __restrict__ q_norm,
+    const bf16*    __restrict__ k_norm,
+    const int32_t* __restrict__ pos_y,
+    const int32_t* __restrict__ pos_x,
+    bf16*          __restrict__ q_bf16,
+    bf16*          __restrict__ k_bf16,
+    bf16*          __restrict__ v_bf16,
+    fp8_e4m3*      __restrict__ q_fp8,
+    fp8_e4m3*      __restrict__ k_fp8,
+    fp8_e4m3*      __restrict__ v_fp8,
+    float*         __restrict__ q_scale,
+    float*         __restrict__ k_scale,
+    float*         __restrict__ v_scale,
+    int32_t                     num_tokens,
+    int32_t                     num_heads,
+    float                       freq_step,
+    float                       eps) {
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tok  = blockIdx.x * 4 + wid;
+    if (tok >= num_tokens) return;
+
+    const int gh   = blockIdx.y; // 0..3*H-1
+    const int kind = gh / num_heads;
+    const int h    = gh - kind * num_heads;
+
+    const bf16* src = qkv + (static_cast<int64_t>(tok) * (3 * num_heads) + gh) * 64;
+    const int64_t head_idx = static_cast<int64_t>(tok) * num_heads + h;
+
+    float x0 = __bfloat162float(__ldg(src + lane));
+    float x1 = __bfloat162float(__ldg(src + lane + 32));
+
+    if (kind == 2) {
+        if constexpr (!kFp8Out) {
+            bf16* dst = v_bf16 + head_idx * 64;
+            dst[lane]      = __float2bfloat16_rn(x0);
+            dst[lane + 32] = __float2bfloat16_rn(x1);
+        } else {
+            const float scale = fmaxf(warp_max(fmaxf(fabsf(x0), fabsf(x1))) / 448.0f, 1e-12f);
+            const float inv_s = 1.0f / scale;
+            if (lane == 0) v_scale[head_idx] = scale;
+            fp8_e4m3* dst = v_fp8 + head_idx * 64;
+            dst[lane]      = fp8_e4m3(fminf(fmaxf(x0 * inv_s, -448.0f), 448.0f));
+            dst[lane + 32] = fp8_e4m3(fminf(fmaxf(x1 * inv_s, -448.0f), 448.0f));
+        }
+        return;
+    }
+
+    const bf16* wn = (kind == 0) ? q_norm : k_norm;
+    if (wn != nullptr) {
+        const float sq = warp_sum(x0 * x0 + x1 * x1);
+        const float rs = rsqrtf(sq * (1.0f / 64.0f) + eps);
+        x0 *= rs * __bfloat162float(__ldg(wn + lane));
+        x1 *= rs * __bfloat162float(__ldg(wn + lane + 32));
+    }
+
+    const bool is_y = (lane < 16);
+    const int  k    = is_y ? lane : (lane - 16);
+    const float pos = static_cast<float>(is_y ? pos_y[tok] : pos_x[tok]);
+    const float inv_freq = __expf(static_cast<float>(k) * freq_step);
+    float s, c;
+    __sincosf(pos * inv_freq, &s, &c);
+    const float r0 = x0 * c - x1 * s;
+    const float r1 = x1 * c + x0 * s;
+
+    if constexpr (!kFp8Out) {
+        bf16* dst = ((kind == 0) ? q_bf16 : k_bf16) + head_idx * 64;
+        dst[lane]      = __float2bfloat16_rn(r0);
+        dst[lane + 32] = __float2bfloat16_rn(r1);
+    } else {
+        const float scale = fmaxf(warp_max(fmaxf(fabsf(r0), fabsf(r1))) / 448.0f, 1e-12f);
+        const float inv_s = 1.0f / scale;
+        if (lane == 0) {
+            if (kind == 0) q_scale[head_idx] = scale;
+            else           k_scale[head_idx] = scale;
+        }
+        fp8_e4m3* dst = ((kind == 0) ? q_fp8 : k_fp8) + head_idx * 64;
+        dst[lane]      = fp8_e4m3(fminf(fmaxf(r0 * inv_s, -448.0f), 448.0f));
+        dst[lane + 32] = fp8_e4m3(fminf(fmaxf(r1 * inv_s, -448.0f), 448.0f));
+    }
+}
+
 template <bool kFp8Out>
 __global__ void vision_qkv_rope_kernel(
     const bf16*    __restrict__ qkv,
@@ -136,7 +224,8 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
     bf16*          __restrict__ q_out,
     bf16*          __restrict__ k_cache,
     bf16*          __restrict__ v_cache,
-    int32_t                     kv_offset,
+    int32_t                     kv_offset_imm,
+    const int32_t* __restrict__ dev_kv_offset,
     int32_t                     num_heads,
     int32_t                     num_kv_heads,
     int32_t                     head_dim,
@@ -148,12 +237,17 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
     const int gh   = blockIdx.y;
     const int lane = threadIdx.x;
     const int total_h = num_heads + 2 * num_kv_heads;
+    const int32_t kv_offset = (dev_kv_offset != nullptr) ? *dev_kv_offset : kv_offset_imm;
     const bf16* src = qkv + (static_cast<int64_t>(tok) * total_h + gh) * head_dim;
 
     if (gh >= num_heads + num_kv_heads) {
         const int vh = gh - num_heads - num_kv_heads;
         bf16* dst = v_cache + (static_cast<int64_t>(kv_offset + tok) * num_kv_heads + vh) * head_dim;
-        for (int i = lane; i < head_dim; i += 32) dst[i] = src[i];
+        if (head_dim == 128) {
+            *reinterpret_cast<uint2*>(dst + lane * 4) = __ldg(reinterpret_cast<const uint2*>(src + lane * 4));
+        } else {
+            for (int i = lane; i < head_dim; i += 32) dst[i] = src[i];
+        }
         return;
     }
 
@@ -188,11 +282,19 @@ void launch_vision_qkv_rope_bf16(
     int32_t num_tokens, int32_t num_heads, int32_t head_dim, float rope_theta, float eps, cudaStream_t stream) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim / 2);
-    dim3 grid(num_tokens, 3 * num_heads);
-    vision_qkv_rope_kernel<false><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
-        qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        num_heads, head_dim, freq_step, eps);
+    if (head_dim == 64) {
+        dim3 grid((num_tokens + 3) / 4, 3 * num_heads);
+        vision_qkv_rope_d64_kernel<false><<<grid, 128, 0, stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            num_tokens, num_heads, freq_step, eps);
+    } else {
+        dim3 grid(num_tokens, 3 * num_heads);
+        vision_qkv_rope_kernel<false><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            num_heads, head_dim, freq_step, eps);
+    }
     BK_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -204,11 +306,19 @@ void launch_vision_qkv_rope_fp8(
     int32_t num_tokens, int32_t num_heads, int32_t head_dim, float rope_theta, float eps, cudaStream_t stream) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim / 2);
-    dim3 grid(num_tokens, 3 * num_heads);
-    vision_qkv_rope_kernel<true><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
-        qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
-        q_out, k_out, v_out, q_scale, k_scale, v_scale,
-        num_heads, head_dim, freq_step, eps);
+    if (head_dim == 64) {
+        dim3 grid((num_tokens + 3) / 4, 3 * num_heads);
+        vision_qkv_rope_d64_kernel<true><<<grid, 128, 0, stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
+            q_out, k_out, v_out, q_scale, k_scale, v_scale,
+            num_tokens, num_heads, freq_step, eps);
+    } else {
+        dim3 grid(num_tokens, 3 * num_heads);
+        vision_qkv_rope_kernel<true><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
+            q_out, k_out, v_out, q_scale, k_scale, v_scale,
+            num_heads, head_dim, freq_step, eps);
+    }
     BK_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -216,13 +326,13 @@ void launch_decoder_qkv_mrope_kvwrite(
     const bf16* qkv, const int32_t* pos_t, const int32_t* pos_h, const int32_t* pos_w,
     bf16* q_out, bf16* k_cache, bf16* v_cache,
     int32_t num_tokens, int32_t kv_offset, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim,
-    int32_t sec0, int32_t sec1, float rope_theta, cudaStream_t stream) {
+    int32_t sec0, int32_t sec1, float rope_theta, cudaStream_t stream, const int32_t* dev_kv_offset) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim);
     dim3 grid(num_tokens, num_heads + 2 * num_kv_heads);
     decoder_qkv_mrope_kvwrite_kernel<<<grid, 32, 0, stream>>>(
         qkv, pos_t, pos_h, pos_w, q_out, k_cache, v_cache,
-        kv_offset, num_heads, num_kv_heads, head_dim, sec0, sec0 + sec1, freq_step);
+        kv_offset, dev_kv_offset, num_heads, num_kv_heads, head_dim, sec0, sec0 + sec1, freq_step);
     BK_CUDA_CHECK(cudaGetLastError());
 }
 

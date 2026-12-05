@@ -5,6 +5,8 @@
 #include "blackwell/gemm.hpp"
 #include "blackwell/mxfp8.hpp"
 #include "blackwell/norm.hpp"
+#include "blackwell/rope.hpp"
+#include "blackwell/sampling.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -76,8 +78,8 @@ int main() {
                     tag, ms_bf, flops / (ms_bf * 1e9), ms_mx, flops / (ms_mx * 1e9), ms_bf / ms_mx);
     }
 
-    // 2. Memory-bound Decode GEMV (L2-cold HBM rotation): BF16 vs Vectorized W8A16 MXFP8 (M=1, M=4)
-    std::printf("\n=== 2. Decode GEMV (L2-Cold HBM): BF16 vs Blackwell W8A16 MXFP8 ===\n");
+    // 2. Memory-bound Decode GEMV (L2-cold GDDR7 rotation): BF16 vs Vectorized W8A16 MXFP8 (M=1, M=4)
+    std::printf("\n=== 2. Decode GEMV (L2-Cold GDDR7): BF16 vs Blackwell W8A16 MXFP8 ===\n");
     struct GemvShape { int32_t M, N, K; const char* tag; };
     const GemvShape vshapes[] = {
         {1,  9216, 1536, "LLM MLP M=1      (9216x1536)"},
@@ -152,11 +154,11 @@ int main() {
         bf16* kc = arena.alloc<bf16>(static_cast<size_t>(kv_len + 4) * Hkv * d);
         bf16* vc = arena.alloc<bf16>(static_cast<size_t>(kv_len + 4) * Hkv * d);
         bf16* o  = arena.alloc<bf16>(4 * Hq * d);
-        float* scr = arena.alloc<float>(4 * Hq * 16 * 130);
+        float* scr = arena.alloc<float>(4 * Hq * 32 * 130);
         const double kv_bytes = 2.0 * kv_len * Hkv * d * 2.0;
         const double ms_m1 = bench_ms(stream, 10, 100, [&]() { launch_causal_gqa_bf16(q, kc, vc, o, scr, 1, kv_len, Hq, Hkv, d, 0.088388f, stream); });
         const double ms_m4 = bench_ms(stream, 10, 100, [&]() { launch_causal_gqa_bf16(q, kc, vc, o, scr, 4, kv_len, Hq, Hkv, d, 0.088388f, stream); });
-        std::printf("  Split-KV GQA d=128 KV=%-4d | M=1: %6.3f ms (%5.1f GB/s) | M=4 (MTP-3): %6.3f ms (%5.1f eff GB/s)\n",
+        std::printf("  Reg-Only Split-KV GQA d=128 KV=%-4d | M=1: %6.3f ms (%5.1f GB/s) | M=4 (MTP-3): %6.3f ms (%6.1f eff GB/s)\n",
                     kv_len, ms_m1, kv_bytes / (ms_m1 * 1e6), ms_m4, (4.0 * kv_bytes) / (ms_m4 * 1e6));
     }
 
@@ -185,6 +187,33 @@ int main() {
         const double ms_ge = bench_ms(stream, 10, 100, [&]() { launch_fused_geglu_mxfp8(gu, sq, ss, rows, rows, d_ff, stream); });
         std::printf("  Fused SwiGLU->MXFP8         (4096x4608) | %6.3f ms (%5.1f GB/s)\n", ms_sw, glu_bytes / (ms_sw * 1e6));
         std::printf("  Fused GeGLU->MXFP8          (4096x4608) | %6.3f ms (%5.1f GB/s)\n", ms_ge, glu_bytes / (ms_ge * 1e6));
+
+        // Zero-SMEM Vision QKV+Norm+2D RoPE->FP8 (N=4096, H=16, d=64)
+        bf16* qkv_v = arena.alloc<bf16>(static_cast<size_t>(rows) * 3 * 16 * 64);
+        bf16* qn_v  = arena.alloc<bf16>(64);
+        bf16* kn_v  = arena.alloc<bf16>(64);
+        int32_t* py = arena.alloc<int32_t>(rows);
+        int32_t* px = arena.alloc<int32_t>(rows);
+        fp8_e4m3* qf_v = arena.alloc<fp8_e4m3>(static_cast<size_t>(rows) * 16 * 64);
+        fp8_e4m3* kf_v = arena.alloc<fp8_e4m3>(static_cast<size_t>(rows) * 16 * 64);
+        fp8_e4m3* vf_v = arena.alloc<fp8_e4m3>(static_cast<size_t>(rows) * 16 * 64);
+        float* qs_v = arena.alloc<float>(static_cast<size_t>(rows) * 16);
+        float* ks_v = arena.alloc<float>(static_cast<size_t>(rows) * 16);
+        float* vs_v = arena.alloc<float>(static_cast<size_t>(rows) * 16);
+        const double rope_bytes = static_cast<double>(rows) * 3 * 16 * 64 * (2.0 + 1.0);
+        const double ms_rope = bench_ms(stream, 10, 100, [&]() {
+            launch_vision_qkv_rope_fp8(qkv_v, qn_v, kn_v, py, px, qf_v, kf_v, vf_v, qs_v, ks_v, vs_v, rows, 16, 64, 10000.0f, 1e-5f, stream);
+        });
+        std::printf("  Zero-SMEM Vision RoPE->FP8  (4096x3072) | %6.3f ms (%5.1f GB/s)\n", ms_rope, rope_bytes / (ms_rope * 1e6));
+
+        // 2-Stage Multi-SM Float4 Argmax (vocab=59392)
+        const int32_t V = 59392;
+        float* logits = arena.alloc<float>(static_cast<size_t>(4) * V);
+        int32_t* ids  = arena.alloc<int32_t>(4);
+        const double ms_am1 = bench_ms(stream, 20, 200, [&]() { launch_argmax_f32(logits, ids, 1, V, stream); });
+        const double ms_am4 = bench_ms(stream, 20, 200, [&]() { launch_argmax_f32(logits, ids, 4, V, stream); });
+        std::printf("  Multi-SM Float4 Argmax (V=59392)        | M=1: %5.2f us (%5.1f GB/s) | M=4: %5.2f us (%5.1f GB/s)\n",
+                    ms_am1 * 1000.0, (V * 4.0) / (ms_am1 * 1e6), ms_am4 * 1000.0, (4.0 * V * 4.0) / (ms_am4 * 1e6));
     }
 
     cudaStreamDestroy(stream);
