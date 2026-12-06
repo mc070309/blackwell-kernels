@@ -2,7 +2,7 @@
 
 Zero-dependency **C++20 / CUDA 20** operator library targeting **NVIDIA Blackwell (`sm_120a`, RTX 50 series)** GPUs.
 
-Extracted and generalized from production inference engines built for Blackwell — [`molmo3-cuda`](https://github.com/mc070309/molmo3-cuda) (Molmo3-8B Hybrid NVFP4+MXFP8), [`lfm3-cuda`](https://github.com/mc070309/lfm3-cuda) (LFM3-1.7B Tri-Hybrid), [`glm-ocr-cuda`](https://github.com/mc070309/glm-ocr-cuda) (GLM-OCR + MTP-3), and [`eg2-cuda`](https://github.com/mc070309/eg2-cuda) (EmbeddingGemma 2) — so new model backends can drop in battle-tested `sm_120a` kernels via CMake `add_subdirectory` or `FetchContent`.
+Extracted and generalized from production inference engines built for Blackwell — [`depthpro2-cuda`](https://github.com/mc070309/depthpro2-cuda) (Apple Depth Pro 2 MXFP8 + FP8 Ring KV), [`molmo3-cuda`](https://github.com/mc070309/molmo3-cuda) (Molmo3-8B Hybrid NVFP4+MXFP8), [`lfm3-cuda`](https://github.com/mc070309/lfm3-cuda) (LFM3-1.7B Tri-Hybrid), [`glm-ocr-cuda`](https://github.com/mc070309/glm-ocr-cuda) (GLM-OCR + MTP-3), and [`eg2-cuda`](https://github.com/mc070309/eg2-cuda) (EmbeddingGemma 2) — so new model backends can drop in battle-tested `sm_120a` kernels via CMake `add_subdirectory` or `FetchContent`.
 
 ---
 
@@ -15,7 +15,7 @@ Extracted and generalized from production inference engines built for Blackwell 
 | **GEMM & Decode GEMV** | `blackwell/gemm.hpp` | Heuristic-cached `cuBLASLt` **BF16 / MXFP8 / NVFP4** GEMM (up to **`239.6 TF/s`**), **128-bit `uint4` W4A16 NVFP4 Decode GEMV (`347.1 GB/s` L2-cold GDDR7)**, and **W8A16 MXFP8 Decode GEMV (`M = 1..8`)** |
 | **Zero-Quant Fused Norms** | `blackwell/norm.hpp` | `RMSNorm`, Sandwich/Pre-Norm `PostNorm+Res+PreNorm` writing **MXFP8 directly** (any `dim % 32 == 0`, zero-SMEM register fast paths for `1024 / 1536 / 2048`), `LayerNorm+GELU_erf`, and `MTP ConcatNorm` |
 | **Zero-Quant Activations** | `blackwell/activation.hpp` | Fused `SwiGLU` and `GeGLU` (BF16 & direct MXFP8 output) |
-| **Tensor Core FlashAttention** | `blackwell/attention.hpp` | Hand-written PTX `mma.sync.aligned.m16n8k16.bf16` (`d=64` Bidir), **`m16n8k32.e4m3` FP8 FlashAttention (`d=64` Bidir & `d=128` Causal GQA) → direct MXFP8 output**, and **Zero-SMEM Register-Only 32-Split GQA FlashDecoding (`d=128`, `M = 1..8`, CUDA-Graph dynamic `dev_kv_offset`)** |
+| **Tensor Core FlashAttention** | `blackwell/attention.hpp` | Hand-written PTX `mma.sync.aligned.m16n8k16.bf16` (`d=64` Bidir), **`m16n8k32.e4m3` FP8 FlashAttention with pre-transposed MMA-packed `s_vt` (`d=64` Bidir/Rectangular-Batched & `d=128` Causal GQA, `41.2 TF/s`) → direct MXFP8 output**, and **Zero-SMEM Register-Only 32-Split GQA FlashDecoding (`d=128`, `M = 1..8`, CUDA-Graph dynamic `dev_kv_offset`)** |
 | **2D / 3D RoPE + KV Write** | `blackwell/rope.hpp` | **Zero-SMEM Register-Only** 2D Axial Split-Half RoPE (`d=64`, optional `q_norm`/`k_norm`, BF16 & FP8) and 1D/3D Interleaved M-RoPE + `uint2` KV Cache scatter (CUDA-Graph dynamic `dev_kv_offset`) |
 | **Memory & IO Primitives** | `blackwell/arena.hpp`, `safetensors.hpp`, `sampling.hpp` | Zero-fragmentation RAII `GpuArena` bump allocator, zero-dependency C++20 Safetensors reader (BF16/F16/F32), embedding lookup, and **2-stage multi-SM `float4` GPU argmax** (CUDA-Graph safe) |
 
@@ -51,7 +51,7 @@ All numbers below are directly measured by `build/bench_kernels` (L2-cold GDDR7 
 | Kernel | Config | Throughput / Bandwidth | Speedup |
 | :--- | :--- | :---: | :---: |
 | `bidir_flash_attn_bf16` (`m16n8k16.bf16`) | `d=64, H=16, N=4096` | 2.610 ms (`26.3 TF/s`) | 1.00× |
-| `bidir_flash_attn_fp8_mxfp8_out` (`m16n8k32.e4m3`) | `d=64, H=16, N=4096` (emits MXFP8 directly) | **2.050 ms (`33.5 TF/s`)** | **1.27×** |
+| `bidir_flash_attn_fp8_mxfp8_out` (`m16n8k32.e4m3` + `s_vt`) | `d=64, H=16, N=4096` (emits MXFP8 directly) | **1.667 ms (`41.2 TF/s`)** | **1.57×** |
 | `causal_gqa_bf16` (Reg-Only 32-Split FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=1` | **0.044 ms (`378.1 GB/s`)** | **1.66×** vs 8-split |
 | `causal_gqa_bf16` (Reg-Only 32-Split FlashDecoding) | `d=128, 16Q/8KV, KV=4096, M=4` (MTP-3) | **0.084 ms (`798.0 eff GB/s`)** | **1.15×** vs 8-split |
 

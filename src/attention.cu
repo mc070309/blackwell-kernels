@@ -39,13 +39,6 @@ __device__ __forceinline__ uint32_t pack_f4_e4m3_u32(float a, float b, float c, 
     return static_cast<uint32_t>(p0.__x) | (static_cast<uint32_t>(p1.__x) << 16);
 }
 
-__device__ __forceinline__ uint32_t pack_fp8x4_u32(fp8_e4m3 a, fp8_e4m3 b, fp8_e4m3 c, fp8_e4m3 d) {
-    return static_cast<uint32_t>(a.__x) |
-           (static_cast<uint32_t>(b.__x) << 8) |
-           (static_cast<uint32_t>(c.__x) << 16) |
-           (static_cast<uint32_t>(d.__x) << 24);
-}
-
 __device__ __forceinline__ uint32_t pack_bf16x2_u32(bf16 a, bf16 b) {
     __nv_bfloat162 p{a, b};
     return *reinterpret_cast<const uint32_t*>(&p);
@@ -350,7 +343,8 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
     const float*    __restrict__ v_scale,
     fp8_e4m3*       __restrict__ out_fp8,
     uint8_t*        __restrict__ out_sf,
-    int32_t                      M,
+    int32_t                      q_len,
+    int32_t                      kv_len,
     int32_t                      kv_offset,
     int32_t                      num_heads,
     int32_t                      num_kv_heads,
@@ -363,15 +357,17 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
     constexpr int kKN8        = kBc / 8;
     constexpr int kKK32       = kBc / 32;
     constexpr int kSmemStride = kHeadDim + 16;
+    constexpr int kVtStride   = kBc + 4; // 4-byte aligned, bank-conflict free MMA-packed V transpose
 
-    __shared__ fp8_e4m3 s_k[kBc * kSmemStride];
-    __shared__ fp8_e4m3 s_v[kBc * kSmemStride];
+    __shared__ alignas(16) fp8_e4m3 s_k[kBc * kSmemStride];
+    __shared__ alignas(16) fp8_e4m3 s_vt[kHeadDim * kVtStride];
     __shared__ float    s_ks[kBc];
     __shared__ float    s_vs[kBc];
 
     const int q_block_start = blockIdx.x * kBr;
     const int head_q        = blockIdx.y;
-    if (q_block_start >= M) return;
+    const int batch_idx     = blockIdx.z;
+    if (q_block_start >= q_len) return;
 
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -380,12 +376,21 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
 
     const int r0 = q_block_start + wid * 16 + gid;
     const int r1 = r0 + 8;
-    const bool r0_valid = (r0 < M);
-    const bool r1_valid = (r1 < M);
+    const bool r0_valid = (r0 < q_len);
+    const bool r1_valid = (r1 < q_len);
 
     const int head_kv = head_q / (num_heads / num_kv_heads);
-    const float sq0 = (r0_valid ? q_scale[static_cast<int64_t>(r0) * num_heads + head_q] : 0.0f) * attn_scale;
-    const float sq1 = (r1_valid ? q_scale[static_cast<int64_t>(r1) * num_heads + head_q] : 0.0f) * attn_scale;
+    const int64_t q_tok_off = static_cast<int64_t>(batch_idx) * q_len;
+    const int64_t k_tok_off = static_cast<int64_t>(batch_idx) * kv_len;
+    const fp8_e4m3* q_b  = q + q_tok_off * num_heads * kHeadDim;
+    const fp8_e4m3* k_b  = k + k_tok_off * num_kv_heads * kHeadDim;
+    const fp8_e4m3* v_b  = v + k_tok_off * num_kv_heads * kHeadDim;
+    const float*    qs_b = q_scale + q_tok_off * num_heads;
+    const float*    ks_b = k_scale + k_tok_off * num_kv_heads;
+    const float*    vs_b = v_scale + k_tok_off * num_kv_heads;
+
+    const float sq0 = (r0_valid ? qs_b[static_cast<int64_t>(r0) * num_heads + head_q] : 0.0f) * attn_scale;
+    const float sq1 = (r1_valid ? qs_b[static_cast<int64_t>(r1) * num_heads + head_q] : 0.0f) * attn_scale;
 
     uint32_t q_frag[kDK32][4];
     const int64_t q_r0_base = (static_cast<int64_t>(r0) * num_heads + head_q) * kHeadDim;
@@ -394,10 +399,10 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
     for (int dk = 0; dk < kDK32; ++dk) {
         const int c0 = dk * 32 + tid * 4;
         const int c1 = c0 + 16;
-        q_frag[dk][0] = r0_valid ? *reinterpret_cast<const uint32_t*>(q + q_r0_base + c0) : 0u;
-        q_frag[dk][1] = r1_valid ? *reinterpret_cast<const uint32_t*>(q + q_r1_base + c0) : 0u;
-        q_frag[dk][2] = r0_valid ? *reinterpret_cast<const uint32_t*>(q + q_r0_base + c1) : 0u;
-        q_frag[dk][3] = r1_valid ? *reinterpret_cast<const uint32_t*>(q + q_r1_base + c1) : 0u;
+        q_frag[dk][0] = r0_valid ? *reinterpret_cast<const uint32_t*>(q_b + q_r0_base + c0) : 0u;
+        q_frag[dk][1] = r1_valid ? *reinterpret_cast<const uint32_t*>(q_b + q_r1_base + c0) : 0u;
+        q_frag[dk][2] = r0_valid ? *reinterpret_cast<const uint32_t*>(q_b + q_r0_base + c1) : 0u;
+        q_frag[dk][3] = r1_valid ? *reinterpret_cast<const uint32_t*>(q_b + q_r1_base + c1) : 0u;
     }
 
     float o_frag[kDN8][4];
@@ -408,7 +413,7 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
     float m1 = -1e30f, l1 = 0.0f;
     float v_scale_run = 0.0f;
 
-    const int kv_end = kCausal ? min(kv_offset + M, kv_offset + q_block_start + kBr) : M;
+    const int kv_end = kCausal ? min(kv_offset + q_len, kv_offset + q_block_start + kBr) : kv_len;
     constexpr int kVecPerRow = kHeadDim / 16;
     constexpr int kTotalVecs = kBc * kVecPerRow;
 
@@ -417,23 +422,28 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
         for (int idx = threadIdx.x; idx < kTotalVecs; idx += kThreads) {
             const int r     = idx / kVecPerRow;
             const int v_col = (idx - r * kVecPerRow) * 16;
+            const int dst_k = (r & 0x30) | ((r & 6) << 1) | ((r & 8) >> 2) | (r & 1);
             uint4* sk_dst = reinterpret_cast<uint4*>(s_k + r * kSmemStride + v_col);
-            uint4* sv_dst = reinterpret_cast<uint4*>(s_v + r * kSmemStride + v_col);
+            uint4 kv_v = make_uint4(0u, 0u, 0u, 0u);
             if (r < tile_len) {
                 const int64_t kv_off = (static_cast<int64_t>(k_base + r) * num_kv_heads + head_kv) * kHeadDim + v_col;
-                *sk_dst = *reinterpret_cast<const uint4*>(k + kv_off);
-                *sv_dst = *reinterpret_cast<const uint4*>(v + kv_off);
+                *sk_dst = *reinterpret_cast<const uint4*>(k_b + kv_off);
+                kv_v    = *reinterpret_cast<const uint4*>(v_b + kv_off);
             } else {
-                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                *sk_dst = z; *sv_dst = z;
+                *sk_dst = kv_v;
+            }
+            const fp8_e4m3* vb = reinterpret_cast<const fp8_e4m3*>(&kv_v);
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                s_vt[(v_col + c) * kVtStride + dst_k] = vb[c];
             }
         }
         if (threadIdx.x < kBc) {
             const int r = threadIdx.x;
             if (r < tile_len) {
                 const int64_t h_idx = static_cast<int64_t>(k_base + r) * num_kv_heads + head_kv;
-                s_ks[r] = k_scale[h_idx];
-                s_vs[r] = v_scale[h_idx];
+                s_ks[r] = ks_b[h_idx];
+                s_vs[r] = vs_b[h_idx];
             } else {
                 s_ks[r] = 0.0f; s_vs[r] = 0.0f;
             }
@@ -542,16 +552,14 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
 
         #pragma unroll
         for (int kk = 0; kk < kKK32; ++kk) {
-            const int k0 = kk * 32 + tid * 2;
+            const int k_off0 = kk * 32 + tid * 4;
+            const int k_off1 = k_off0 + 16;
             #pragma unroll
             for (int dn = 0; dn < kDN8; ++dn) {
                 const int d_col = dn * 8 + gid;
-                const uint32_t vb0 = pack_fp8x4_u32(
-                    s_v[(k0 + 0)  * kSmemStride + d_col], s_v[(k0 + 1)  * kSmemStride + d_col],
-                    s_v[(k0 + 8)  * kSmemStride + d_col], s_v[(k0 + 9)  * kSmemStride + d_col]);
-                const uint32_t vb1 = pack_fp8x4_u32(
-                    s_v[(k0 + 16) * kSmemStride + d_col], s_v[(k0 + 17) * kSmemStride + d_col],
-                    s_v[(k0 + 24) * kSmemStride + d_col], s_v[(k0 + 25) * kSmemStride + d_col]);
+                const fp8_e4m3* vr = s_vt + d_col * kVtStride;
+                const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(vr + k_off0);
+                const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(vr + k_off1);
                 mma_m16n8k32_e4m3(
                     o_frag[dn][0], o_frag[dn][1], o_frag[dn][2], o_frag[dn][3],
                     p_frag[kk][0], p_frag[kk][1], p_frag[kk][2], p_frag[kk][3],
@@ -564,8 +572,10 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
 
     const float out_s0 = (l0 > 0.0f) ? (v_scale_run / (448.0f * l0)) : 0.0f;
     const float out_s1 = (l1 > 0.0f) ? (v_scale_run / (448.0f * l1)) : 0.0f;
-    const int64_t o_r0_base = (static_cast<int64_t>(r0) * num_heads + head_q) * kHeadDim;
-    const int64_t o_r1_base = (static_cast<int64_t>(r1) * num_heads + head_q) * kHeadDim;
+    const int32_t g_r0 = batch_idx * q_len + r0;
+    const int32_t g_r1 = batch_idx * q_len + r1;
+    const int64_t o_r0_base = (static_cast<int64_t>(g_r0) * num_heads + head_q) * kHeadDim;
+    const int64_t o_r1_base = (static_cast<int64_t>(g_r1) * num_heads + head_q) * kHeadDim;
 
     const int32_t k_tiles = ((num_heads * kHeadDim) / 32 + 3) / 4;
     const int32_t kb_head = (head_q * kHeadDim) / 32;
@@ -600,8 +610,8 @@ __global__ void fp8_flash_attn_mxfp8_out_kernel(
             }
         }
         if (tid == 0) {
-            if (r0_valid) out_sf[mxfp8_sf_offset(r0, kb_head + kb_l, k_tiles)] = e0;
-            if (r1_valid) out_sf[mxfp8_sf_offset(r1, kb_head + kb_l, k_tiles)] = e1;
+            if (r0_valid) out_sf[mxfp8_sf_offset(g_r0, kb_head + kb_l, k_tiles)] = e0;
+            if (r1_valid) out_sf[mxfp8_sf_offset(g_r1, kb_head + kb_l, k_tiles)] = e1;
         }
     }
 }
@@ -897,13 +907,31 @@ void launch_bidir_flash_attn_fp8_mxfp8_out(
     float attn_scale, cudaStream_t stream) {
     if (num_tokens <= 0) return;
     if (head_dim != 64) throw std::invalid_argument("launch_bidir_flash_attn_fp8_mxfp8_out expects head_dim == 64");
-    dim3 grid((num_tokens + 63) / 64, num_heads);
+    dim3 grid((num_tokens + 63) / 64, num_heads, 1);
     fp8_flash_attn_mxfp8_out_kernel<64, false, 64><<<grid, 128, 0, stream>>>(
         q, k, v, q_scale, k_scale, v_scale, out_fp8, out_sf,
-        num_tokens, 0, num_heads, num_heads, attn_scale);
+        num_tokens, num_tokens, 0, num_heads, num_heads, attn_scale);
     BK_CUDA_CHECK(cudaGetLastError());
     if (padded_tokens > num_tokens) {
         launch_mxfp8_zero_pad_rows(out_fp8, out_sf, num_tokens, padded_tokens, num_heads * head_dim, stream);
+    }
+}
+
+void launch_rect_flash_attn_d64_fp8_mxfp8_out(
+    const fp8_e4m3* q, const fp8_e4m3* k, const fp8_e4m3* v,
+    const float* q_scale, const float* k_scale, const float* v_scale,
+    fp8_e4m3* out_fp8, uint8_t* out_sf,
+    int32_t B, int32_t q_len, int32_t kv_len, int32_t padded_M, int32_t num_heads,
+    float attn_scale, cudaStream_t stream) {
+    if (B <= 0 || q_len <= 0 || kv_len <= 0) return;
+    dim3 grid((q_len + 63) / 64, num_heads, B);
+    fp8_flash_attn_mxfp8_out_kernel<64, false, 64><<<grid, 128, 0, stream>>>(
+        q, k, v, q_scale, k_scale, v_scale, out_fp8, out_sf,
+        q_len, kv_len, 0, num_heads, num_heads, attn_scale);
+    BK_CUDA_CHECK(cudaGetLastError());
+    const int32_t M = B * q_len;
+    if (padded_M > M) {
+        launch_mxfp8_zero_pad_rows(out_fp8, out_sf, M, padded_M, num_heads * 64, stream);
     }
 }
 
@@ -958,10 +986,10 @@ void launch_causal_gqa_prefill_fp8_mxfp8_out(
     quantize_heads_bf16_to_fp8_kernel<<<dim3(kv_total, num_kv_heads), 32, 0, stream>>>(k_cache, k_fp8_tmp, k_s_tmp, num_kv_heads, head_dim);
     quantize_heads_bf16_to_fp8_kernel<<<dim3(kv_total, num_kv_heads), 32, 0, stream>>>(v_cache, v_fp8_tmp, v_s_tmp, num_kv_heads, head_dim);
 
-    dim3 grid((M + 63) / 64, num_heads);
+    dim3 grid((M + 63) / 64, num_heads, 1);
     fp8_flash_attn_mxfp8_out_kernel<128, true, 64><<<grid, 128, 0, stream>>>(
         q_fp8_tmp, k_fp8_tmp, v_fp8_tmp, q_s_tmp, k_s_tmp, v_s_tmp,
-        out_fp8, out_sf, M, kv_offset, num_heads, num_kv_heads, attn_scale);
+        out_fp8, out_sf, M, kv_total, kv_offset, num_heads, num_kv_heads, attn_scale);
     BK_CUDA_CHECK(cudaGetLastError());
     if (padded_M > M) {
         launch_mxfp8_zero_pad_rows(out_fp8, out_sf, M, padded_M, num_heads * head_dim, stream);

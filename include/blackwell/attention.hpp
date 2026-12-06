@@ -17,7 +17,8 @@ void launch_bidir_flash_attn_bf16(
     float        attn_scale,
     cudaStream_t stream);
 
-// Bidirectional Full FlashAttention (d=64): Blackwell PTX mma.sync.aligned.m16n8k32.e4m3 FP8 -> Direct MXFP8 output!
+// Bidirectional Full FlashAttention (d=64): Blackwell PTX mma.sync.aligned.m16n8k32.e4m3 FP8
+// with pre-transposed MMA-packed s_vt (32-bit ld.shared.u32) -> Direct MXFP8 output!
 void launch_bidir_flash_attn_fp8_mxfp8_out(
     const fp8_e4m3* q,
     const fp8_e4m3* k,
@@ -31,6 +32,25 @@ void launch_bidir_flash_attn_fp8_mxfp8_out(
     int32_t         padded_tokens,
     int32_t         num_heads,
     int32_t         head_dim,
+    float           attn_scale,
+    cudaStream_t    stream);
+
+// Rectangular & Batched FlashAttention (d=64, e.g. Cross-Frame Ring FIFO KV Cache):
+// Q: [B, q_len, H, 64], K/V: [B, kv_len, H, 64] -> Direct MXFP8 [padded_M, H*64] output!
+void launch_rect_flash_attn_d64_fp8_mxfp8_out(
+    const fp8_e4m3* q,
+    const fp8_e4m3* k,
+    const fp8_e4m3* v,
+    const float*    q_scale,
+    const float*    k_scale,
+    const float*    v_scale,
+    fp8_e4m3*       out_fp8,
+    uint8_t*        out_sf,
+    int32_t         B,
+    int32_t         q_len,
+    int32_t         kv_len,
+    int32_t         padded_M,
+    int32_t         num_heads,
     float           attn_scale,
     cudaStream_t    stream);
 
